@@ -1,0 +1,185 @@
+mod commands;
+mod db;
+mod douyin_bridge;
+mod downloader;
+mod media_time;
+mod models;
+mod naming;
+mod scheduler;
+
+use crate::db::Database;
+use crate::scheduler::{start_background_scheduler, AppState};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    Manager, WindowEvent,
+};
+use tauri_plugin_autostart::MacosLauncher;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--minimized"]),
+        ))
+        .setup(|app| {
+            let app_data_dir: PathBuf = app
+                .path()
+                .app_local_data_dir()
+                .unwrap_or_else(|_| PathBuf::from("."));
+            let db_path = app_data_dir.join("douyin_downloader.db");
+
+            let db = Database::open(&db_path).expect("初始化 SQLite 数据库失败");
+            db.add_log("info", "抖音关注自动下载器已启动");
+            let state = Arc::new(AppState::new(db));
+            app.manage(state.clone());
+
+            // 初始化系统托盘（支持后台 24 小时常驻）
+            setup_tray(app.handle())?;
+
+            // 启动 24 小时后台定时巡检调度器
+            start_background_scheduler(app.handle().clone(), state.clone());
+
+            // 后台自动补刷此前已下载文件的元数据与系统时间为发布时间
+            let state_for_fix = state.clone();
+            std::thread::spawn(move || {
+                if let (Ok(settings), Ok(items)) = (
+                    state_for_fix.db.get_settings(),
+                    state_for_fix.db.list_completed_files_with_time(),
+                ) {
+                    let root = PathBuf::from(settings.download_dir);
+                    for (create_time, rel_files) in items {
+                        let expected = std::time::UNIX_EPOCH
+                            + std::time::Duration::from_secs(create_time as u64);
+                        for rel in rel_files {
+                            let full = root.join(rel);
+                            if let Ok(meta) = std::fs::metadata(&full) {
+                                let need_fix = match meta.modified() {
+                                    Ok(m) => {
+                                        let diff = m
+                                            .duration_since(expected)
+                                            .or_else(|_| expected.duration_since(m))
+                                            .unwrap_or_default();
+                                        diff.as_secs() > 5
+                                    }
+                                    Err(_) => true,
+                                };
+                                if need_fix {
+                                    let _ = media_time::apply_publish_time(&full, create_time);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
+            // 主窗口关闭时根据设置最小化到托盘
+            if let Some(main_win) = app.get_webview_window("main") {
+                let win_clone = main_win.clone();
+                let state_clone = state.clone();
+                main_win.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        let minimize = state_clone
+                            .db
+                            .get_settings()
+                            .map(|s| s.minimize_to_tray)
+                            .unwrap_or(true);
+                        if minimize {
+                            api.prevent_close();
+                            let _ = win_clone.hide();
+                        }
+                    }
+                });
+            }
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::open_douyin_login_window,
+            commands::check_login_status,
+            commands::hide_douyin_window,
+            commands::get_login_profile,
+            commands::clear_login_profile,
+            commands::get_settings,
+            commands::save_settings,
+            commands::open_download_folder,
+            commands::list_creators,
+            commands::merge_creators,
+            commands::split_account,
+            commands::update_creator,
+            commands::add_manual_account,
+            commands::sync_creator_now,
+            commands::deactivate_account,
+            commands::start_sync_now,
+            commands::stop_sync,
+            commands::resume_after_captcha,
+            commands::retry_failed_works,
+            commands::get_sync_status,
+            commands::get_logs,
+            commands::bridge_log,
+            commands::bridge_report_self,
+            commands::bridge_report_followings_page,
+            commands::bridge_report_followings_done,
+            commands::bridge_report_posts_page,
+            commands::bridge_report_posts_done,
+            commands::bridge_report_captcha,
+        ])
+        .run(tauri::generate_context!())
+        .expect("启动抖音关注自动下载器失败");
+}
+
+fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "show", "打开主界面", true, None::<&str>)?;
+    let sync_item = MenuItem::with_id(app, "sync", "立即同步", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "完全退出", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &sync_item, &quit_item])?;
+
+    let mut tray_builder = TrayIconBuilder::new()
+        .menu(&menu)
+        .tooltip("抖音关注自动下载器（后台运行中）")
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.unminimize();
+                    let _ = win.set_focus();
+                }
+            }
+            "sync" => {
+                let state = app.state::<Arc<AppState>>();
+                scheduler::spawn_full_sync(app.clone(), state.inner().clone());
+            }
+            "quit" => {
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let app = tray.app_handle();
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.unminimize();
+                    let _ = win.set_focus();
+                }
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon() {
+        tray_builder = tray_builder.icon(icon.clone());
+    }
+
+    tray_builder.build(app)?;
+    Ok(())
+}

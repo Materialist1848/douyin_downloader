@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "douyin-bridge",
+  "description": "内置抖音 WebView 桥接窗口权限",
+  "windows": ["douyin_bridge"],
+  "remote": {
+    "urls": [
+      "https://www.douyin.com/*",
+      "https://*.douyin.com/*",
+      "https://douyin.com/*"
+    ]
+  },
+  "permissions": [
+    "core:default"
+  ]
+}
