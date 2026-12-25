@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { api, formatSpeed } from "../api/tauri";
-import type { CreatorWithAccounts, LogEntry, LoginProfile, SyncSnapshot } from "../types";
+import type { CreatorWithAccounts, LogEntry, LoginProfile, RuntimeInfo, SyncSnapshot } from "../types";
 
 const props = defineProps<{
+  runtime: RuntimeInfo;
   status: SyncSnapshot;
   login: LoginProfile;
   creators: CreatorWithAccounts[];
@@ -90,7 +91,9 @@ async function handleOpenFolder() {
     <div class="page-header">
       <h2 class="page-title">总览与同步任务</h2>
       <div class="btn-group">
-        <button class="btn" @click="handleOpenFolder">打开下载目录</button>
+        <button v-if="runtime.mode === 'desktop'" class="btn" @click="handleOpenFolder">
+          打开下载目录
+        </button>
         <button
           v-if="totalFailedAll > 0 && !isRunning"
           class="btn btn-warning"
@@ -131,7 +134,7 @@ async function handleOpenFolder() {
         <div class="stat-value">{{ status.sessionDownloaded }} / {{ status.sessionFailed }}</div>
       </div>
       <div class="stat-box">
-        <div class="stat-label">下次 24h 自动巡检</div>
+        <div class="stat-label">下次定时自动巡检</div>
         <div class="stat-value" style="font-size: 13px; margin-top: 6px;">
           {{ status.nextScheduledAt || "未开启自动巡检" }}
         </div>

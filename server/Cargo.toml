@@ -1,0 +1,19 @@
+[package]
+name = "douyin-server"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+douyin-core = { path = "../core" }
+anyhow = "1"
+axum = { version = "0.8", features = ["json"] }
+chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-tungstenite = "0.26"
+tower-http = { version = "0.6", features = ["fs", "cors"] }

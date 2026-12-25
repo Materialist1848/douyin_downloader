@@ -1,6 +1,7 @@
 use crate::models::{
-    Account, AppSettings, BridgeFollowingItem, BridgePostItem, Creator, CreatorWithAccounts,
-    LogEntry, LoginProfile, MediaType, MergeResult, WorkRecord, WorkStatus,
+    Account, AppSettings, BackupAccountEntry, BackupAuthSection, BackupCreatorEntry,
+    BridgeFollowingItem, BridgePostItem, ConfigBackup, Creator, CreatorWithAccounts,
+    ImportBackupResult, LogEntry, LoginProfile, MediaType, MergeResult, WorkRecord, WorkStatus,
 };
 use crate::naming::{default_download_dir, sanitize_windows_name};
 use anyhow::{anyhow, Context, Result};
@@ -162,6 +163,9 @@ impl Database {
         let default = AppSettings {
             download_dir: default_download_dir().to_string_lossy().to_string(),
             sync_interval_hours: 24,
+            schedule_mode: "interval".to_string(),
+            schedule_hour: 3,
+            schedule_minute: 0,
             auto_sync_enabled: true,
             concurrent_downloads: 1,
             download_threads: 1,
@@ -170,6 +174,7 @@ impl Database {
             download_delay_sec: 2,
             minimize_to_tray: true,
             auto_start: false,
+            config_sync_path: String::new(),
         };
         Ok(default)
     }
@@ -1122,6 +1127,185 @@ impl Database {
             ids.push(id?);
         }
         Ok(ids)
+    }
+
+    /// 导出完整配置备份（软件设置 + 登录信息与 Cookie + 博主及大小号分组关系）
+    pub fn export_config_backup(&self) -> Result<ConfigBackup> {
+        let settings = self.get_settings()?;
+        let login_profile = self.get_login_profile()?;
+        let cookie = self.get_cookie()?;
+        let active_creators = self.list_active_creators()?;
+
+        let creators = active_creators
+            .into_iter()
+            .map(|c| BackupCreatorEntry {
+                display_name: c.creator.display_name,
+                folder_name: c.creator.folder_name,
+                enabled: c.creator.enabled,
+                note: c.creator.note,
+                accounts: c
+                    .accounts
+                    .into_iter()
+                    .map(|a| BackupAccountEntry {
+                        sec_uid: a.sec_uid,
+                        uid: a.uid,
+                        nickname: a.nickname,
+                        unique_id: a.unique_id,
+                        avatar_url: a.avatar_url,
+                        label: a.label,
+                        source: a.source,
+                        is_following: a.is_following,
+                    })
+                    .collect(),
+            })
+            .collect();
+
+        Ok(ConfigBackup {
+            version: 1,
+            exported_at: Self::now_str(),
+            settings,
+            auth: BackupAuthSection {
+                login_profile,
+                cookie,
+            },
+            creators,
+        })
+    }
+
+    /// 导入配置备份（安全合并，不删除已有已下载作品记录，自动恢复登录态与大小号分组）
+    /// - `preserve_download_dir`: 若传入 Some(dir)，则强制保留本机下载目录（例如 Docker 固定 `/download` 或跨系统导入）
+    pub fn import_config_backup(
+        &self,
+        backup: &ConfigBackup,
+        preserve_download_dir: Option<&str>,
+    ) -> Result<ImportBackupResult> {
+        let mut settings = backup.settings.clone();
+        if let Some(dir) = preserve_download_dir {
+            if !dir.trim().is_empty() {
+                settings.download_dir = dir.to_string();
+            }
+        }
+        self.save_settings(&settings)?;
+
+        let mut auth_restored = false;
+        if !backup.auth.cookie.trim().is_empty() {
+            self.save_cookie(&backup.auth.cookie)?;
+            let mut profile = backup.auth.login_profile.clone();
+            profile.logged_in = true;
+            if profile.nickname.trim().is_empty() {
+                profile.nickname = "已同步抖音账号".to_string();
+            }
+            if profile.cookie_updated_at.is_none() {
+                profile.cookie_updated_at = Some(Self::now_str());
+            }
+            self.save_login_profile(&profile)?;
+            auth_restored = true;
+        } else if backup.auth.login_profile.logged_in {
+            self.save_login_profile(&backup.auth.login_profile)?;
+        }
+
+        let mut conn = self.conn.lock().map_err(|_| anyhow!("数据库锁异常"))?;
+        let tx = conn.transaction()?;
+        let now = Self::now_str();
+
+        let mut creators_imported = 0usize;
+        let mut accounts_imported = 0usize;
+
+        for cr in &backup.creators {
+            if cr.accounts.is_empty() {
+                continue;
+            }
+            // 若该组文件夹名或其中任一账号的归属已存在，则复用对应创作者；否则新建创作者
+            let existing_creator_id: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM creators WHERE folder_name = ?1",
+                    params![cr.folder_name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+
+            let creator_id = if let Some(cid) = existing_creator_id {
+                tx.execute(
+                    "UPDATE creators SET display_name = ?1, enabled = ?2, note = ?3, updated_at = ?4 WHERE id = ?5",
+                    params![
+                        cr.display_name,
+                        if cr.enabled { 1 } else { 0 },
+                        cr.note,
+                        now,
+                        cid
+                    ],
+                )?;
+                cid
+            } else {
+                let folder_name = Self::allocate_unique_folder_name(&tx, &cr.folder_name, None)?;
+                tx.execute(
+                    "INSERT INTO creators (display_name, folder_name, enabled, note, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                    params![
+                        cr.display_name,
+                        folder_name,
+                        if cr.enabled { 1 } else { 0 },
+                        cr.note,
+                        now
+                    ],
+                )?;
+                tx.last_insert_rowid()
+            };
+            creators_imported += 1;
+
+            for acc in &cr.accounts {
+                if acc.sec_uid.trim().is_empty() {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO accounts
+                     (sec_uid, uid, creator_id, nickname, unique_id, avatar_url, label, source, is_following, initial_sync_done, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?10)
+                     ON CONFLICT(sec_uid) DO UPDATE SET
+                       uid = CASE WHEN excluded.uid != '' THEN excluded.uid ELSE accounts.uid END,
+                       creator_id = excluded.creator_id,
+                       nickname = CASE WHEN excluded.nickname != '' THEN excluded.nickname ELSE accounts.nickname END,
+                       unique_id = CASE WHEN excluded.unique_id != '' THEN excluded.unique_id ELSE accounts.unique_id END,
+                       avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE accounts.avatar_url END,
+                       label = excluded.label,
+                       source = excluded.source,
+                       is_following = excluded.is_following,
+                       updated_at = excluded.updated_at",
+                    params![
+                        acc.sec_uid,
+                        acc.uid,
+                        creator_id,
+                        acc.nickname,
+                        acc.unique_id,
+                        acc.avatar_url,
+                        acc.label,
+                        acc.source,
+                        if acc.is_following { 1 } else { 0 },
+                        now
+                    ],
+                )?;
+                // 同步作品归属到合并后的最新 creator_id
+                tx.execute(
+                    "UPDATE works SET creator_id = ?1, updated_at = ?2 WHERE account_sec_uid = ?3",
+                    params![creator_id, now, acc.sec_uid],
+                )?;
+                accounts_imported += 1;
+            }
+        }
+
+        // 清理导入后不再挂接任何账号的空壳创作者
+        tx.execute(
+            "DELETE FROM creators WHERE NOT EXISTS (SELECT 1 FROM accounts a WHERE a.creator_id = creators.id)",
+            [],
+        )?;
+
+        tx.commit()?;
+        Ok(ImportBackupResult {
+            settings_updated: true,
+            auth_restored,
+            creators_imported,
+            accounts_imported,
+        })
     }
 
     /// 更新作品状态

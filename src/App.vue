@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from "vue";
 import type { UnlistenFn } from "@tauri-apps/api/event";
-import { api } from "./api/tauri";
+import { api, isDesktopRuntime } from "./api/tauri";
 import type {
   AppSettings,
   CreatorWithAccounts,
   LogEntry,
   LoginProfile,
+  RuntimeInfo,
   SyncSnapshot,
 } from "./types";
 import OverviewPanel from "./components/OverviewPanel.vue";
@@ -20,6 +21,13 @@ const activeTab = ref<TabKey>("overview");
 const toastMsg = ref("");
 let toastTimer: number | null = null;
 
+const runtime = ref<RuntimeInfo>({
+  mode: isDesktopRuntime() ? "desktop" : "docker",
+  version: "0.2.0",
+  defaultConfigPath: "",
+  downloadDirLocked: !isDesktopRuntime(),
+});
+
 const login = ref<LoginProfile>({
   loggedIn: false,
   uid: "",
@@ -32,6 +40,9 @@ const login = ref<LoginProfile>({
 const settings = ref<AppSettings>({
   downloadDir: "",
   syncIntervalHours: 24,
+  scheduleMode: "interval",
+  scheduleHour: 3,
+  scheduleMinute: 0,
   autoSyncEnabled: true,
   concurrentDownloads: 1,
   downloadThreads: 1,
@@ -40,6 +51,7 @@ const settings = ref<AppSettings>({
   downloadDelaySec: 2,
   minimizeToTray: true,
   autoStart: false,
+  configSyncPath: "",
 });
 
 const status = ref<SyncSnapshot>({
@@ -70,18 +82,20 @@ function showToast(msg: string) {
   if (toastTimer) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
     toastMsg.value = "";
-  }, 3500);
+  }, 4000);
 }
 
 async function refreshAll() {
   try {
-    const [p, s, st, c, l] = await Promise.all([
+    const [rt, p, s, st, c, l] = await Promise.all([
+      api.getRuntimeInfo(),
       api.getLoginProfile(),
       api.getSettings(),
       api.getSyncStatus(),
       api.listCreators(),
       api.getLogs(120),
     ]);
+    runtime.value = rt;
     login.value = p;
     settings.value = s;
     status.value = st;
@@ -123,7 +137,9 @@ onUnmounted(() => {
     <aside class="sidebar">
       <div class="brand">
         抖音关注下载器
-        <small>大小号归档 · 24h 自动巡检</small>
+        <small>
+          {{ runtime.mode === "docker" ? "Docker WebUI · NAS 归档" : "桌面端 · 大小号自动归档" }}
+        </small>
       </div>
 
       <button
@@ -164,7 +180,7 @@ onUnmounted(() => {
             </strong>
           </div>
           <div style="margin-top: 4px; font-size: 11px;">
-            {{ login.loggedIn ? "点击管理登录/验证窗口" : "点击扫码登录" }}
+            {{ login.loggedIn ? "点击管理登录 / 导入备份" : "点击扫码或导入配置登录" }}
           </div>
         </div>
       </div>
@@ -173,6 +189,7 @@ onUnmounted(() => {
     <main class="main-content">
       <OverviewPanel
         v-if="activeTab === 'overview'"
+        :runtime="runtime"
         :status="status"
         :login="login"
         :creators="creators"
@@ -183,21 +200,25 @@ onUnmounted(() => {
       />
       <CreatorsPanel
         v-else-if="activeTab === 'creators'"
+        :runtime="runtime"
         :creators="creators"
         @toast="showToast"
         @refresh="refreshAll"
       />
       <LoginPanel
         v-else-if="activeTab === 'login'"
+        :runtime="runtime"
         :login="login"
         @toast="showToast"
         @refresh="refreshAll"
       />
       <SettingsPanel
         v-else
+        :runtime="runtime"
         :settings="settings"
         @toast="showToast"
-        @saved="(s) => (settings = s)"
+        @saved="(s) => { settings = s; refreshAll(); }"
+        @refresh="refreshAll"
       />
     </main>
 

@@ -1,0 +1,13 @@
+node_modules/
+dist/
+target/
+src-tauri/target/
+src-tauri/gen/
+.git/
+.github/
+*.db
+*.db-wal
+*.db-shm
+*.tmp
+*.log
+webview_profile/

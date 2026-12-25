@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { api } from "../api/tauri";
-import type { CreatorWithAccounts } from "../types";
+import type { CreatorWithAccounts, RuntimeInfo } from "../types";
 
 const props = defineProps<{
+  runtime: RuntimeInfo;
   creators: CreatorWithAccounts[];
 }>();
 
@@ -290,7 +291,11 @@ async function handleSyncCreator(item: CreatorWithAccounts) {
           <button class="btn btn-sm btn-primary" @click="handleSyncCreator(item)">
             同步此博主
           </button>
-          <button class="btn btn-sm" @click="openCreatorFolder(item.creator.folderName)">
+          <button
+            v-if="runtime.mode === 'desktop'"
+            class="btn btn-sm"
+            @click="openCreatorFolder(item.creator.folderName)"
+          >
             打开文件夹
           </button>
           <button class="btn btn-sm" @click="openAddModal(item.creator.id)">

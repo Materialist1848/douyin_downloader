@@ -1,14 +1,11 @@
 mod commands;
-mod db;
 mod douyin_bridge;
-mod downloader;
-mod media_time;
-mod models;
-mod naming;
 mod scheduler;
 
-use crate::db::Database;
 use crate::scheduler::{start_background_scheduler, AppState};
+use douyin_core::config_sync;
+use douyin_core::db::Database;
+use douyin_core::media_time;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{
@@ -34,16 +31,20 @@ pub fn run() {
                 .app_local_data_dir()
                 .unwrap_or_else(|_| PathBuf::from("."));
             let db_path = app_data_dir.join("douyin_downloader.db");
+            let default_config_path = app_data_dir.join("config.json");
 
             let db = Database::open(&db_path).expect("初始化 SQLite 数据库失败");
+
+            // 若本地尚未登录但存在 config.json，自动恢复配置与登录态
+            let _ = config_sync::bootstrap_from_config_if_needed(&db, &default_config_path, None);
+
             db.add_log("info", "抖音关注自动下载器已启动");
-            let state = Arc::new(AppState::new(db));
+            let state = Arc::new(AppState::new(db, default_config_path));
+            // 启动时自动确保最新 config.json 存在
+            state.persist_config_backup();
             app.manage(state.clone());
 
-            // 初始化系统托盘（支持后台 24 小时常驻）
             setup_tray(app.handle())?;
-
-            // 启动 24 小时后台定时巡检调度器
             start_background_scheduler(app.handle().clone(), state.clone());
 
             // 后台自动补刷此前已下载文件的元数据与系统时间为发布时间
@@ -79,7 +80,6 @@ pub fn run() {
                 }
             });
 
-            // 主窗口关闭时根据设置最小化到托盘
             if let Some(main_win) = app.get_webview_window("main") {
                 let win_clone = main_win.clone();
                 let state_clone = state.clone();
@@ -101,13 +101,18 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::get_runtime_info,
             commands::open_douyin_login_window,
             commands::check_login_status,
+            commands::import_cookie_direct,
             commands::hide_douyin_window,
             commands::get_login_profile,
             commands::clear_login_profile,
             commands::get_settings,
             commands::save_settings,
+            commands::export_config_json,
+            commands::save_config_to_file,
+            commands::import_config_json,
             commands::open_download_folder,
             commands::list_creators,
             commands::merge_creators,

@@ -1,10 +1,14 @@
-use crate::douyin_bridge::{ensure_bridge_window, extract_bridge_cookie, has_login_cookie};
-use crate::models::{
-    Account, AppSettings, BridgeFollowingItem, BridgePostItem, CreatorWithAccounts, LogEntry,
-    LoginProfile, MergeResult, SyncSnapshot,
+use crate::douyin_bridge::{
+    ensure_bridge_window, extract_bridge_cookie, has_login_cookie, inject_cookie_to_webview,
 };
 use crate::scheduler::{handle_bridge_posts_page, spawn_creator_sync, spawn_full_sync, AppState};
-use chrono::{Duration as ChronoDuration, Local};
+use chrono::Local;
+use douyin_core::api_script::resolve_sec_uid_from_input;
+use douyin_core::config_sync;
+use douyin_core::models::{
+    Account, AppSettings, BridgeFollowingItem, BridgePostItem, CreatorWithAccounts,
+    ImportBackupResult, LogEntry, LoginProfile, MergeResult, RuntimeInfo, SyncSnapshot,
+};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -12,8 +16,22 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_opener::OpenerExt;
 
+/// 返回当前运行模式与默认配置备份路径
+#[tauri::command]
+pub fn get_runtime_info(state: State<'_, Arc<AppState>>) -> RuntimeInfo {
+    RuntimeInfo {
+        mode: "desktop".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        default_config_path: state.default_config_path.to_string_lossy().to_string(),
+        download_dir_locked: false,
+    }
+}
+
 /// 检测内置 WebView2 中的抖音 Cookie，若已登录则立即更新并通知前端
-pub fn sync_login_state_from_cookies(app: &AppHandle, state: &Arc<AppState>) -> Result<LoginProfile, String> {
+pub fn sync_login_state_from_cookies(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+) -> Result<LoginProfile, String> {
     let cookie = extract_bridge_cookie(app).map_err(|e| e.to_string())?;
     if !has_login_cookie(&cookie) {
         return state.db.get_login_profile().map_err(|e| e.to_string());
@@ -37,12 +55,12 @@ pub fn sync_login_state_from_cookies(app: &AppHandle, state: &Arc<AppState>) -> 
             .db
             .add_log("info", "已通过内置窗口 Cookie 检测到抖音扫码登录成功");
     }
+    state.persist_config_backup();
     let _ = app.emit("login-updated", profile.clone());
     Ok(profile)
 }
 
 /// 打开内置抖音 WebView2 扫码登录/查看窗口
-/// 注意：Windows 下创建 WebView2 窗口必须在非主线程（async command）中调用，避免主线程消息循环死锁
 #[tauri::command]
 pub async fn open_douyin_login_window(
     app: AppHandle,
@@ -50,7 +68,6 @@ pub async fn open_douyin_login_window(
 ) -> Result<(), String> {
     ensure_bridge_window(&app, true).map_err(|e| e.to_string())?;
 
-    // 后台轮询检测扫码登录 Cookie（每 2 秒一次，最多 5 分钟），扫完码主界面自动响应并自动收起扫码窗口
     let app_clone = app.clone();
     let state_clone = state.inner().clone();
     tauri::async_runtime::spawn(async move {
@@ -83,6 +100,37 @@ pub async fn check_login_status(
     sync_login_state_from_cookies(&app, state.inner())
 }
 
+/// 直接粘贴 Cookie 字符串导入登录（并自动注入内置 WebView2 与写入 config.json）
+#[tauri::command]
+pub async fn import_cookie_direct(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    cookie: String,
+) -> Result<LoginProfile, String> {
+    let trimmed = cookie.trim();
+    if !has_login_cookie(trimmed) {
+        return Err("提供的 Cookie 中未包含有效登录凭证（需包含 sessionid / sid_tt / uid_tt 等）".to_string());
+    }
+    let _ = inject_cookie_to_webview(&app, trimmed);
+    let _ = state.db.save_cookie(trimmed);
+    let mut profile = state.db.get_login_profile().unwrap_or_default();
+    profile.logged_in = true;
+    if profile.nickname.trim().is_empty() {
+        profile.nickname = "已导入登录账号".to_string();
+    }
+    profile.cookie_updated_at = Some(Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
+    state
+        .db
+        .save_login_profile(&profile)
+        .map_err(|e| e.to_string())?;
+    state.persist_config_backup();
+    state
+        .db
+        .add_log("info", "已通过 Cookie 直接导入登录状态并自动保存 config.json");
+    let _ = app.emit("login-updated", profile.clone());
+    Ok(profile)
+}
+
 /// 隐藏内置抖音窗口（保持后台登录态）
 #[tauri::command]
 pub async fn hide_douyin_window(app: AppHandle) -> Result<(), String> {
@@ -92,13 +140,11 @@ pub async fn hide_douyin_window(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// 获取当前登录信息
 #[tauri::command]
 pub fn get_login_profile(state: State<'_, Arc<AppState>>) -> Result<LoginProfile, String> {
     state.db.get_login_profile().map_err(|e| e.to_string())
 }
 
-/// 退出登录状态记录（不删除本地已下载视频）
 #[tauri::command]
 pub fn clear_login_profile(
     app: AppHandle,
@@ -110,24 +156,22 @@ pub fn clear_login_profile(
         .save_login_profile(&empty)
         .map_err(|e| e.to_string())?;
     let _ = state.db.save_cookie("");
+    state.persist_config_backup();
     let _ = app.emit("login-updated", empty);
     Ok(())
 }
 
-/// 获取软件设置
 #[tauri::command]
 pub fn get_settings(state: State<'_, Arc<AppState>>) -> Result<AppSettings, String> {
     state.db.get_settings().map_err(|e| e.to_string())
 }
 
-/// 保存软件设置（含下载目录、24小时周期、开机自启）
 #[tauri::command]
 pub fn save_settings(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     settings: AppSettings,
 ) -> Result<(), String> {
-    // 应用开机自启开关
     let autostart = app.autolaunch();
     if settings.auto_start {
         let _ = autostart.enable();
@@ -140,29 +184,74 @@ pub fn save_settings(
         .save_settings(&settings)
         .map_err(|e| e.to_string())?;
 
-    // 更新下次定时巡检时间
-    if settings.auto_sync_enabled {
-        let next = Local::now() + ChronoDuration::hours(settings.sync_interval_hours as i64);
-        if let Ok(mut guard) = state.next_run_time.lock() {
-            *guard = Some(next);
-        }
-        state.update_snapshot(&app, |s| {
-            s.next_scheduled_at = Some(next.format("%Y-%m-%d %H:%M:%S").to_string());
-        });
-    } else {
-        if let Ok(mut guard) = state.next_run_time.lock() {
-            *guard = None;
-        }
-        state.update_snapshot(&app, |s| {
-            s.next_scheduled_at = None;
-        });
-    }
-
-    state.db.add_log("info", "软件设置已保存");
+    let _ = state.refresh_next_schedule(&app);
+    state.persist_config_backup();
+    state.db.add_log("info", "软件设置已保存并自动备份至 config.json");
     Ok(())
 }
 
-/// 在资源管理器中打开下载根目录或指定博主文件夹
+/// 导出完整 config.json 字符串（含设置、登录信息与 Cookie、博主大小号映射）
+#[tauri::command]
+pub fn export_config_json(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    state.persist_config_backup();
+    config_sync::export_backup_json(&state.db).map_err(|e| e.to_string())
+}
+
+/// 将 config.json 保存到指定路径（供桌面端另存为文件）
+#[tauri::command]
+pub fn save_config_to_file(
+    state: State<'_, Arc<AppState>>,
+    file_path: String,
+) -> Result<(), String> {
+    config_sync::save_backup_to_path(&state.db, &PathBuf::from(file_path))
+        .map_err(|e| e.to_string())
+}
+
+/// 导入 config.json 备份（桌面端与 Docker 互通；若来源为 Linux `/download` 则自动保留当前 Windows 下载目录）
+#[tauri::command]
+pub async fn import_config_json(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    json_content: String,
+) -> Result<ImportBackupResult, String> {
+    let current_dl = state
+        .db
+        .get_settings()
+        .map(|s| s.download_dir)
+        .unwrap_or_default();
+    let preserve = if json_content.contains("\"/download\"") && !current_dl.is_empty() {
+        Some(current_dl.as_str())
+    } else {
+        None
+    };
+
+    let res = config_sync::import_backup_json(&state.db, &json_content, preserve)
+        .map_err(|e| e.to_string())?;
+
+    if res.auth_restored {
+        if let Ok(cookie) = state.db.get_cookie() {
+            let _ = inject_cookie_to_webview(&app, &cookie);
+        }
+        if let Ok(profile) = state.db.get_login_profile() {
+            let _ = app.emit("login-updated", profile);
+        }
+    }
+
+    let _ = state.refresh_next_schedule(&app);
+    state.persist_config_backup();
+    state.db.add_log(
+        "info",
+        &format!(
+            "已导入 config.json 配置备份（恢复登录态: {}，导入 {} 个博主 / {} 个账号）",
+            if res.auth_restored { "是" } else { "否" },
+            res.creators_imported,
+            res.accounts_imported
+        ),
+    );
+    let _ = app.emit("creators-updated", ());
+    Ok(res)
+}
+
 #[tauri::command]
 pub fn open_download_folder(
     app: AppHandle,
@@ -183,13 +272,11 @@ pub fn open_download_folder(
     Ok(())
 }
 
-/// 获取活跃创作者列表（含名下绑定的大小号）
 #[tauri::command]
 pub fn list_creators(state: State<'_, Arc<AppState>>) -> Result<Vec<CreatorWithAccounts>, String> {
     state.db.list_active_creators().map_err(|e| e.to_string())
 }
 
-/// 合并多个创作者（大小号绑定到同一个文件夹，自动迁移历史文件；若后台空闲则立即同步该博主名下未下载的小号）
 #[tauri::command]
 pub async fn merge_creators(
     app: AppHandle,
@@ -215,11 +302,15 @@ pub async fn merge_creators(
             res.merged_accounts, res.moved_files
         ),
     );
+    state.persist_config_backup();
     let _ = app.emit("creators-updated", ());
 
-    // 若已登录且当前空闲，自动开始扫描并下载合并进来的小号作品
     if !state.is_running.load(Ordering::SeqCst)
-        && state.db.get_login_profile().map(|p| p.logged_in).unwrap_or(false)
+        && state
+            .db
+            .get_login_profile()
+            .map(|p| p.logged_in)
+            .unwrap_or(false)
     {
         spawn_creator_sync(app, state.inner().clone(), res.target_creator_id);
     }
@@ -227,7 +318,6 @@ pub async fn merge_creators(
     Ok(res)
 }
 
-/// 将小号从当前博主解绑拆分为独立博主
 #[tauri::command]
 pub fn split_account(
     app: AppHandle,
@@ -239,11 +329,11 @@ pub fn split_account(
         .split_account(&sec_uid)
         .map_err(|e| e.to_string())?;
     state.db.add_log("info", "已将指定账号解绑为独立博主");
+    state.persist_config_backup();
     let _ = app.emit("creators-updated", ());
     Ok(new_id)
 }
 
-/// 修改博主名称/文件夹名/是否启用同步
 #[tauri::command]
 pub fn update_creator(
     app: AppHandle,
@@ -262,11 +352,11 @@ pub fn update_creator(
             &PathBuf::from(settings.download_dir),
         )
         .map_err(|e| e.to_string())?;
+    state.persist_config_backup();
     let _ = app.emit("creators-updated", ());
     Ok(())
 }
 
-/// 手动添加未关注的小号并绑定到指定博主（支持直接粘贴抖音主页链接或 sec_uid；若后台空闲则立即自动下载）
 #[tauri::command]
 pub async fn add_manual_account(
     app: AppHandle,
@@ -285,10 +375,15 @@ pub async fn add_manual_account(
         "info",
         &format!("已手动绑定账号 {} ({})", acc.nickname, acc.label),
     );
+    state.persist_config_backup();
     let _ = app.emit("creators-updated", ());
 
     if !state.is_running.load(Ordering::SeqCst)
-        && state.db.get_login_profile().map(|p| p.logged_in).unwrap_or(false)
+        && state
+            .db
+            .get_login_profile()
+            .map(|p| p.logged_in)
+            .unwrap_or(false)
     {
         spawn_creator_sync(app, state.inner().clone(), acc.creator_id);
     }
@@ -296,7 +391,6 @@ pub async fn add_manual_account(
     Ok(acc)
 }
 
-/// 单独立即同步指定博主（包含其名下绑定的全部大小号）
 #[tauri::command]
 pub async fn sync_creator_now(
     app: AppHandle,
@@ -306,14 +400,18 @@ pub async fn sync_creator_now(
     if state.is_running.load(Ordering::SeqCst) {
         return Err("当前已有同步任务正在运行中".to_string());
     }
-    if !state.db.get_login_profile().map(|p| p.logged_in).unwrap_or(false) {
+    if !state
+        .db
+        .get_login_profile()
+        .map(|p| p.logged_in)
+        .unwrap_or(false)
+    {
         return Err("请先在账号登录页扫码登录抖音账号".to_string());
     }
     spawn_creator_sync(app, state.inner().clone(), creator_id);
     Ok(())
 }
 
-/// 移除某个账号出同步清单（保留本地已下载文件）
 #[tauri::command]
 pub fn deactivate_account(
     app: AppHandle,
@@ -327,11 +425,11 @@ pub fn deactivate_account(
     state
         .db
         .add_log("info", "已将该账号移出同步清单（本地文件已保留）");
+    state.persist_config_backup();
     let _ = app.emit("creators-updated", ());
     Ok(())
 }
 
-/// 立即开始一轮同步（async command，避免在 UI 主线程同步触发窗口操作）
 #[tauri::command]
 pub async fn start_sync_now(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
     if state.is_running.load(Ordering::SeqCst) {
@@ -341,14 +439,13 @@ pub async fn start_sync_now(app: AppHandle, state: State<'_, Arc<AppState>>) -> 
     Ok(())
 }
 
-/// 停止当前同步任务
 #[tauri::command]
 pub async fn stop_sync(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
     state.cancel_flag.store(true, Ordering::SeqCst);
     state.waiting_captcha.store(false, Ordering::SeqCst);
     let _ = crate::douyin_bridge::eval_bridge(
         &app,
-        "window.__DY_ABORT_ALL__ = true; window.__DY_ABORT_POSTS__ = true;",
+        "window.__DY_ABORT_ALL__ = true; window.__DY_ABORT_REQ_ID__ = window.__DY_ACTIVE_POST_REQ_ID__;",
     );
     state.captcha_notify.notify_waiters();
     state.bridge_notify.notify_waiters();
@@ -358,14 +455,12 @@ pub async fn stop_sync(app: AppHandle, state: State<'_, Arc<AppState>>) -> Resul
     Ok(())
 }
 
-/// 验证码处理完毕后继续任务
 #[tauri::command]
 pub fn resume_after_captcha(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
     state.resume_from_captcha(&app);
     Ok(())
 }
 
-/// 将失败作品重置为待下载
 #[tauri::command]
 pub fn retry_failed_works(state: State<'_, Arc<AppState>>) -> Result<usize, String> {
     let count = state.db.retry_failed_works().map_err(|e| e.to_string())?;
@@ -375,13 +470,11 @@ pub fn retry_failed_works(state: State<'_, Arc<AppState>>) -> Result<usize, Stri
     Ok(count)
 }
 
-/// 获取当前同步状态快照
 #[tauri::command]
 pub fn get_sync_status(state: State<'_, Arc<AppState>>) -> SyncSnapshot {
     state.get_snapshot()
 }
 
-/// 获取运行日志
 #[tauri::command]
 pub fn get_logs(state: State<'_, Arc<AppState>>, limit: Option<i64>) -> Result<Vec<LogEntry>, String> {
     state
@@ -390,7 +483,17 @@ pub fn get_logs(state: State<'_, Arc<AppState>>, limit: Option<i64>) -> Result<V
         .map_err(|e| e.to_string())
 }
 
-// ================= 以下为内置 WebView 桥接专用上报命令 =================
+// ================= 备用桥接上报命令 =================
+
+#[tauri::command]
+pub fn bridge_log(
+    state: State<'_, Arc<AppState>>,
+    level: String,
+    message: String,
+) -> Result<(), String> {
+    state.db.add_log(&level, &message);
+    Ok(())
+}
 
 #[tauri::command]
 pub fn bridge_report_self(
@@ -417,20 +520,11 @@ pub fn bridge_report_self(
         .db
         .save_login_profile(&profile)
         .map_err(|e| e.to_string())?;
+    state.persist_config_backup();
     state
         .db
         .add_log("info", &format!("已检测到抖音登录账号：{}", nickname));
     let _ = app.emit("login-updated", profile);
-    Ok(())
-}
-
-#[tauri::command]
-pub fn bridge_log(
-    state: State<'_, Arc<AppState>>,
-    level: String,
-    message: String,
-) -> Result<(), String> {
-    state.db.add_log(&level, &message);
     Ok(())
 }
 
@@ -498,53 +592,4 @@ pub async fn bridge_report_captcha(
 ) -> Result<(), String> {
     state.trigger_captcha_pause(&app, &reason);
     Ok(())
-}
-
-/// 从用户输入的抖音主页 URL、手机分享短链文案（如 `v.douyin.com/...`）或纯 `sec_uid` 中解析出真实 `sec_uid`
-async fn resolve_sec_uid_from_input(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if let Some(id) = try_extract_user_path_sec_uid(trimmed) {
-        return Ok(id);
-    }
-
-    // 检查是否包含 http(s):// 短链（例如手机端复制的分享口令包含 https://v.douyin.com/xxx/）
-    if let Some(http_pos) = trimmed.find("http://").or_else(|| trimmed.find("https://")) {
-        let url_candidate: String = trimmed[http_pos..]
-            .chars()
-            .take_while(|c| !c.is_whitespace() && *c != '”' && *c != '"' && *c != '】')
-            .collect();
-        if let Ok(client) = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(5))
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-        {
-            if let Ok(resp) = client.get(&url_candidate).send().await {
-                let final_url = resp.url().as_str();
-                if let Some(id) = try_extract_user_path_sec_uid(final_url) {
-                    return Ok(id);
-                }
-            }
-        }
-    }
-
-    if trimmed.starts_with("MS4wLjAB") && !trimmed.contains('/') && !trimmed.contains(' ') {
-        return Ok(trimmed.to_string());
-    }
-
-    Err("无法从输入内容中识别抖音用户主页链接或 sec_uid，请粘贴博主主页 URL（如 https://www.douyin.com/user/MS4wLjAB... 或手机主页分享链接）".to_string())
-}
-
-fn try_extract_user_path_sec_uid(text: &str) -> Option<String> {
-    let pos = text.find("/user/")?;
-    let rest = &text[pos + 6..];
-    let clean = rest
-        .split(['?', '#', '/', ' ', '"', '\''])
-        .next()
-        .unwrap_or(rest)
-        .trim();
-    if !clean.is_empty() && clean != "self" {
-        Some(clean.to_string())
-    } else {
-        None
-    }
 }

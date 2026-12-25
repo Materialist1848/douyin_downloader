@@ -43,6 +43,9 @@ export interface LoginProfile {
 export interface AppSettings {
   downloadDir: string;
   syncIntervalHours: number;
+  scheduleMode: "daily" | "interval" | string;
+  scheduleHour: number;
+  scheduleMinute: number;
   autoSyncEnabled: boolean;
   concurrentDownloads: number;
   downloadThreads: number;
@@ -51,6 +54,7 @@ export interface AppSettings {
   downloadDelaySec: number;
   minimizeToTray: boolean;
   autoStart: boolean;
+  configSyncPath: string;
 }
 
 export interface SyncSnapshot {
@@ -82,4 +86,23 @@ export interface MergeResult {
   targetCreatorId: number;
   movedFiles: number;
   mergedAccounts: number;
+}
+
+export interface ImportBackupResult {
+  settingsUpdated: boolean;
+  authRestored: boolean;
+  creatorsImported: number;
+  accountsImported: number;
+}
+
+export interface RuntimeInfo {
+  mode: "desktop" | "docker" | string;
+  version: string;
+  defaultConfigPath: string;
+  downloadDirLocked: boolean;
+}
+
+export interface LoginScreenshot {
+  imageBase64: string;
+  loggedIn: boolean;
 }

@@ -1,9 +1,13 @@
-use crate::db::Database;
 use crate::douyin_bridge::{ensure_bridge_window, eval_bridge, extract_bridge_cookie};
-use crate::downloader::MediaDownloader;
-use crate::models::{BridgeFollowingItem, BridgePostItem, SyncSnapshot, WorkStatus};
 use anyhow::Result;
-use chrono::{Duration as ChronoDuration, Local};
+use chrono::Local;
+use douyin_core::config_sync;
+use douyin_core::db::Database;
+use douyin_core::downloader::MediaDownloader;
+use douyin_core::models::{
+    Account, BridgeFollowingItem, BridgePostItem, Creator, SyncSnapshot, WorkStatus,
+};
+use douyin_core::schedule_calc::compute_next_scheduled_time;
 use futures_util::future::join_all;
 use rand::Rng;
 use std::collections::{HashMap, HashSet};
@@ -44,6 +48,7 @@ pub struct BridgeSession {
 /// 全局应用共享状态
 pub struct AppState {
     pub db: Arc<Database>,
+    pub default_config_path: PathBuf,
     pub snapshot: Arc<Mutex<SyncSnapshot>>,
     pub bridge_session: Arc<Mutex<BridgeSession>>,
     pub bridge_notify: Arc<Notify>,
@@ -56,9 +61,10 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(db: Database) -> Self {
+    pub fn new(db: Database, default_config_path: PathBuf) -> Self {
         Self {
             db: Arc::new(db),
+            default_config_path,
             snapshot: Arc::new(Mutex::new(SyncSnapshot::default())),
             bridge_session: Arc::new(Mutex::new(BridgeSession::default())),
             bridge_notify: Arc::new(Notify::new()),
@@ -69,6 +75,28 @@ impl AppState {
             waiting_captcha: Arc::new(AtomicBool::new(false)),
             next_run_time: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// 自动将当前配置、登录态与大小号分组写入本地 `config.json`（及可选同步路径）
+    pub fn persist_config_backup(&self) {
+        config_sync::auto_save_config(&self.db, &self.default_config_path);
+    }
+
+    /// 按当前定时规则重算下一次触发时间并通知前端
+    pub fn refresh_next_schedule(&self, app: &AppHandle) -> Option<String> {
+        let next = self
+            .db
+            .get_settings()
+            .ok()
+            .and_then(|s| compute_next_scheduled_time(Local::now(), &s));
+        if let Ok(mut guard) = self.next_run_time.lock() {
+            *guard = next;
+        }
+        let next_str = next.map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string());
+        self.update_snapshot(app, |s| {
+            s.next_scheduled_at = next_str.clone();
+        });
+        next_str
     }
 
     pub fn update_snapshot<F>(&self, app: &AppHandle, updater: F)
@@ -123,24 +151,13 @@ impl AppState {
     }
 }
 
-/// 启动 24 小时后台定时巡检循环
+/// 启动后台定时巡检循环（支持每天定时 HH:MM 以及从 HH:MM 起每隔 1/2/3/4/6/12/24 小时）
 pub fn start_background_scheduler(app: AppHandle, state: Arc<AppState>) {
     tauri::async_runtime::spawn(async move {
-        // 初始化下一次巡检时间
-        if let Ok(settings) = state.db.get_settings() {
-            if settings.auto_sync_enabled {
-                let next = Local::now() + ChronoDuration::hours(settings.sync_interval_hours as i64);
-                if let Ok(mut guard) = state.next_run_time.lock() {
-                    *guard = Some(next);
-                }
-                state.update_snapshot(&app, |s| {
-                    s.next_scheduled_at = Some(next.format("%Y-%m-%d %H:%M:%S").to_string());
-                });
-            }
-        }
+        let _ = state.refresh_next_schedule(&app);
 
         loop {
-            tokio::time::sleep(Duration::from_secs(30)).await;
+            tokio::time::sleep(Duration::from_secs(20)).await;
 
             let settings = match state.db.get_settings() {
                 Ok(s) => s,
@@ -166,20 +183,13 @@ pub fn start_background_scheduler(app: AppHandle, state: Arc<AppState>) {
                 if profile.logged_in {
                     state
                         .db
-                        .add_log("info", "到达 24 小时定时巡检时间，自动开始同步关注与作品");
+                        .add_log("info", "到达定时巡检时间，自动开始同步关注与作品");
                     spawn_full_sync(app.clone(), state.clone());
                 } else {
                     state
                         .db
                         .add_log("warn", "到达定时巡检时间，但尚未登录抖音账号，已跳过本次巡检");
-                    let next =
-                        Local::now() + ChronoDuration::hours(settings.sync_interval_hours as i64);
-                    if let Ok(mut guard) = state.next_run_time.lock() {
-                        *guard = Some(next);
-                    }
-                    state.update_snapshot(&app, |s| {
-                        s.next_scheduled_at = Some(next.format("%Y-%m-%d %H:%M:%S").to_string());
-                    });
+                    let _ = state.refresh_next_schedule(&app);
                 }
             }
         }
@@ -230,6 +240,7 @@ pub fn spawn_creator_sync(app: AppHandle, state: Arc<AppState>, creator_id: i64)
             }
         }
         state.is_running.store(false, Ordering::SeqCst);
+        state.persist_config_backup();
         let _ = app.emit("creators-updated", ());
     });
 }
@@ -335,8 +346,8 @@ async fn run_single_creator_pipeline(
 async fn scan_single_account(
     app: &AppHandle,
     state: &Arc<AppState>,
-    account: &crate::models::Account,
-    creator: &crate::models::Creator,
+    account: &Account,
+    creator: &Creator,
     scanned_idx: usize,
     total_accounts: usize,
 ) {
@@ -457,17 +468,7 @@ pub fn spawn_full_sync(app: AppHandle, state: Arc<AppState>) {
         let res = run_full_sync_pipeline(&app, &state).await;
 
         let finished_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let next_str = match state.db.get_settings() {
-            Ok(settings) if settings.auto_sync_enabled => {
-                let next =
-                    Local::now() + ChronoDuration::hours(settings.sync_interval_hours as i64);
-                if let Ok(mut guard) = state.next_run_time.lock() {
-                    *guard = Some(next);
-                }
-                Some(next.format("%Y-%m-%d %H:%M:%S").to_string())
-            }
-            _ => None,
-        };
+        let next_str = state.refresh_next_schedule(&app);
 
         match res {
             Ok(()) => {
@@ -509,6 +510,7 @@ pub fn spawn_full_sync(app: AppHandle, state: Arc<AppState>) {
         }
 
         state.is_running.store(false, Ordering::SeqCst);
+        state.persist_config_backup();
         let _ = app.emit("creators-updated", ());
     });
 }
@@ -657,7 +659,7 @@ async fn run_full_sync_pipeline(app: &AppHandle, state: &Arc<AppState>) -> Resul
         };
 
         // 收集当前这同一个博主名下所有尚未扫描的大小号，一次性全部扫完后再一起下载
-        let creator_accounts: Vec<(crate::models::Account, crate::models::Creator)> = live_accounts
+        let creator_accounts: Vec<(Account, Creator)> = live_accounts
             .into_iter()
             .filter(|(a, c)| c.id == current_creator.id && !visited_sec_uids.contains(&a.sec_uid))
             .collect();

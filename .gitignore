@@ -5,6 +5,7 @@ dist-ssr/
 *.local
 
 # Rust / Tauri 构建产物与生成文件
+target/
 src-tauri/target/
 src-tauri/gen/
 

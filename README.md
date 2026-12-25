@@ -1,51 +1,89 @@
 # douyin_downloader
 
-基于 **Tauri 2 + Rust + Vue 3 + TypeScript + SQLite** 开发的 Windows 抖音关注自动下载与归档桌面应用。
+基于 **Rust + Vue 3 + TypeScript + SQLite** 开发的抖音关注自动下载与归档工具，提供 **Windows 桌面版（Tauri 2）** 与 **Linux x86_64 Docker WebUI 版（Axum + Headless Chromium）**，两套形态共享完全一致的界面与 `config.json` 配置备份格式。
 
 ## 核心功能
 
-- **内置扫码登录与后台静默运行**：首次通过内置 Edge WebView2 扫码登录并持久化本地会话，登录成功后自动收起窗口；日常同步与后台巡检全程静默运行，零弹窗打扰。
-- **关注列表自动同步与 24 小时定时巡检**：
-  - 自动拉取关注列表并每 24 小时后台增量巡检。
-  - 新增关注自动加入下载清单；取消关注自动移出清单，**完整保留本地已下载文件与历史记录**。
-- **博主大小号合并归档（1 对 N 映射）**：
-  - 支持勾选同一博主的大号与小号一键合并为一个归档实体，共用同一文件夹，合并时自动迁移已有历史文件。
-  - 支持手动添加未关注的小号（兼容网页主页链接、手机端 `v.douyin.com` 分享短链与 `sec_uid`），以及单博主即时同步与解绑拆分。
-- **纯净文件归档与元数据发布时间写入**：
-  - 默认下载根目录为系统「下载\抖音下载」，可在设置中自由切换；单个博主文件夹内不分子文件夹平铺存放。
-  - 命名格式：`YYYY-MM-DD_标题.mp4`（仅多图图集按 `_01`、`_02` 编号，单个视频/单图不编号；自动清洗 Windows 非法字符与重名防覆盖）。
-  - 图集与实况动态图**仅保存静态图片**，不下载实况视频流与图集背景音乐。
-  - 零外部依赖原地修改 **MP4 媒体创建时间（`mvhd`/`tkhd`/`mdhd`）**、**JPEG EXIF 拍摄时间**及 **Windows 文件创建/修改时间**为作品真实发布时间。
+- **桌面端 & Docker WebUI 双端一致体验**：同一套 Vue 3 界面，桌面端走 Tauri 原生集成（托盘常驻、开机自启），Docker 端通过浏览器访问 `http://<宿主机IP>:8888`。
+- **配置自动备份与跨端免登录同步（`config.json`）**：
+  - 自动保存登录凭证（Cookie）、账号信息、定时规则、并发参数与博主大小号合并分组到 `config.json`。
+  - 支持在桌面端导出 `config.json` 直接放入 Docker 的 `/config/config.json`（或在 WebUI 一键导入），免反复扫码登录。
+- **灵活定时同步调度**：
+  - **每天定时模式**：自定义每天 `HH:MM` 自动巡检一次。
+  - **间隔 X 小时模式**：从每天填入的基准时刻 `HH:MM` 起，每隔 **`1、2、3、4、6、12、24`** 小时自动同步一次。
+- **关注同步与大小号合并归档**：
+  - 新关注自动入队，取关自动移出清单但完整保留本地文件与历史记录。
+  - 支持将同一博主的大号、小号合并为一个归档实体共用单个文件夹（自动迁移历史文件），支持手动添加未关注小号（支持网页主页链接与手机端 `v.douyin.com` 分享短链）及单博主一键即时同步。
+- **纯净文件归档与发布时间元数据写入**：
+  - 默认不分子文件夹平铺存放，命名格式：`YYYY-MM-DD_标题.mp4`（仅多图加 `_01`/`_02` 编号，单个视频/单图不编号）。
+  - 图集与实况动态图**仅下载静态图片**，不下载实况视频流与图集背景音乐。
+  - 零外部依赖原地改写 **MP4 媒体创建时间（`mvhd`/`tkhd`/`mdhd`）**、**JPEG EXIF 拍摄时间**及 **文件创建/修改时间**为作品真实发布时间。
 - **严格按博主顺序下载与可调并发提速**：
-  - 严格把当前博主（含绑定的大小号）的全部待下载作品清空后再切下一个博主。
-  - 默认 `1 视频 × 1 线程` 慢速防风控（支持 `.tmp` 断点续传与网络抖动自动重试）；可在设置中手动调节**同时下载视频数量（1~16）**与**单视频分块下载线程数（1~32）**提速。
-- **Windows 桌面集成**：系统托盘常驻、托盘通知、可选关闭最小化到托盘与开机自启。
+  - 严格清空当前博主（含全部绑定大小号）的待下载作品后再切下一个博主。
+  - 默认 `1 视频 × 1 线程` 慢速防风控，可在设置中自由调整同时下载视频数（1~16）与单视频分块线程数（1~32）。
 
-## 技术栈
+---
 
-- **桌面端框架**：Tauri 2
-- **后端**：Rust (`tokio`, `reqwest`, `rusqlite`, `webview2-com`, `chrono`)
-- **前端**：Vue 3 + TypeScript + Vite
+## Docker 快速部署（Linux x86_64 / NAS）
+
+容器仅需挂载两个目录：
+- **`/config`**：保存 `config.json` 配置备份、SQLite 数据库与持久化浏览器会话。
+- **`/download`**：映射到 NAS 中的下载归档目录。
+
+### 方式一：`docker run`
+
+```bash
+docker run -d \
+  --name douyin-downloader \
+  --restart unless-stopped \
+  --shm-size=512m \
+  -p 8888:8888 \
+  -v /path/to/config:/config \
+  -v /path/to/download:/download \
+  -e TZ=Asia/Shanghai \
+  ghcr.io/materialist1848/douyin_downloader:latest
+```
+
+### 方式二：`docker compose`
+
+使用仓库内置的 `docker-compose.yml`：
+
+```bash
+docker compose up -d
+```
+
+启动后访问 `http://<NAS或宿主机IP>:8888` 即可打开 WebUI。
+
+> **免扫码技巧**：先在 Windows 桌面端登录并整理好大小号，在「软件设置」点击「导出 config.json」，放到宿主机挂载的 `/config/config.json` 后启动容器（或在 WebUI 登录页直接点「导入 config.json 免扫码登录」），即可直接免扫码开跑。
+
+---
+
+## 环境变量（Docker 版）
+
+| 变量名 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `PORT` | `8888` | WebUI 监听端口 |
+| `CONFIG_DIR` | `/config` | 持久化配置目录（含 `config.json` 与数据库） |
+| `DOWNLOAD_DIR` | `/download` | 媒体下载根目录 |
+| `TZ` | `Asia/Shanghai` | 容器时区（决定定时任务与文件名日期） |
+
+---
 
 ## 本地开发与构建
-
-环境要求：Windows 10/11、Rust（含 MSVC 工具链）、Node.js 18+、Edge WebView2 运行时。
 
 ```bash
 # 安装前端依赖
 npm install
 
-# 开发模式运行
+# 桌面端开发模式
 npm run tauri dev
 
-# 构建 Release 可执行文件
+# 运行共享核心单元测试
+cargo test -p douyin-core
+
+# 编译 Docker 后端服务
+cargo build --release -p douyin-server
+
+# 编译 Windows 桌面端 Release
 npx tauri build --no-bundle
-
-# 运行 Rust 单元测试
-cd src-tauri && cargo test
 ```
-
-## 隐私与数据说明
-
-- 所有登录会话（WebView2 Profile）、Cookie 与 SQLite 同步记录均仅保存在本机 `%LOCALAPPDATA%\com.local.douyin-downloader\` 目录中，不上传至任何第三方服务器。
-- 本项目仅供个人离线收藏与备份学习使用，请遵守平台用户协议并尊重创作者版权。
