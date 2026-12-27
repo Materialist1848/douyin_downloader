@@ -4,7 +4,7 @@
 
 ## 核心功能
 
-- **桌面端 & Docker WebUI 双端一致体验**：同一套 Vue 3 界面，桌面端走 Tauri 原生集成（托盘常驻、开机自启），Docker 端通过浏览器访问 `http://<宿主机IP>:8888`。
+- **桌面端 & Docker WebUI 双端一致体验**：同一套 Vue 3 界面，桌面端走 Tauri 原生集成（托盘常驻、开机自启），Docker 端支持 **x86_64 (`linux/amd64`) 与 ARM64 (`linux/arm64`)** 多架构 NAS，浏览器访问 `http://<宿主机IP>:18888`。
 - **配置自动备份与跨端免登录同步（`config.json`）**：
   - 自动保存登录凭证（Cookie）、账号信息、定时规则、并发参数与博主大小号合并分组到 `config.json`。
   - 支持在桌面端导出 `config.json` 直接放入 Docker 的 `/config/config.json`（或在 WebUI 一键导入），免反复扫码登录。
@@ -24,7 +24,7 @@
 
 ---
 
-## Docker 快速部署（Linux x86_64 / NAS）
+## Docker 快速部署（支持 Linux x86_64 / ARM64 NAS）
 
 容器仅需挂载两个目录：
 - **`/config`**：保存 `config.json` 配置备份、SQLite 数据库与持久化浏览器会话。
@@ -37,7 +37,7 @@ docker run -d \
   --name douyin-downloader \
   --restart unless-stopped \
   --shm-size=512m \
-  -p 8888:8888 \
+  -p 18888:18888 \
   -v /path/to/config:/config \
   -v /path/to/download:/download \
   -e TZ=Asia/Shanghai \
@@ -52,7 +52,7 @@ docker run -d \
 docker compose up -d
 ```
 
-启动后访问 `http://<NAS或宿主机IP>:8888` 即可打开 WebUI。
+启动后访问 `http://<NAS或宿主机IP>:18888` 即可打开 WebUI。
 
 > **免扫码技巧**：先在 Windows 桌面端登录并整理好大小号，在「软件设置」点击「导出 config.json」，放到宿主机挂载的 `/config/config.json` 后启动容器（或在 WebUI 登录页直接点「导入 config.json 免扫码登录」），即可直接免扫码开跑。
 
@@ -62,7 +62,7 @@ docker compose up -d
 
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `PORT` | `8888` | WebUI 监听端口 |
+| `PORT` | `18888` | WebUI 监听端口 |
 | `CONFIG_DIR` | `/config` | 持久化配置目录（含 `config.json` 与数据库） |
 | `DOWNLOAD_DIR` | `/download` | 媒体下载根目录 |
 | `TZ` | `Asia/Shanghai` | 容器时区（决定定时任务与文件名日期） |

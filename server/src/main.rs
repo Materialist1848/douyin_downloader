@@ -15,7 +15,7 @@ async fn main() {
     let port: u16 = std::env::var("PORT")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(8888);
+        .unwrap_or(18888);
     let config_dir = PathBuf::from(
         std::env::var("CONFIG_DIR").unwrap_or_else(|_| "/config".to_string()),
     );

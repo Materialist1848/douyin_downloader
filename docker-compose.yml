@@ -4,11 +4,11 @@ services:
     container_name: douyin-downloader
     restart: unless-stopped
     ports:
-      - "8888:8888"
+      - "18888:18888"
     volumes:
       - ./config:/config
       - ./download:/download
     environment:
       - TZ=Asia/Shanghai
-      - PORT=8888
+      - PORT=18888
     shm_size: "512m"
