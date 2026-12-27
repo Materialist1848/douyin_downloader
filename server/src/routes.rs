@@ -1,6 +1,9 @@
 use crate::scheduler::{spawn_creator_sync, spawn_full_sync, ServerEvent, ServerState};
 use axum::{
-    extract::{Query, State},
+    extract::{
+        ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
+        Query, State,
+    },
     http::StatusCode,
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -41,6 +44,7 @@ pub fn build_router(state: Arc<ServerState>, static_dir: PathBuf) -> Router {
         .route("/login/profile", get(get_login_profile))
         .route("/login/open", post(open_login_qr))
         .route("/login/reload", post(reload_login_page))
+        .route("/login/live", get(login_live_ws))
         .route("/login/screenshot", get(get_login_screenshot))
         .route("/login/click", post(click_login_page))
         .route("/login/drag", post(drag_login_page))
@@ -221,6 +225,160 @@ async fn drag_login_page(
         .map_err(err_500)?;
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     build_screenshot_resp(&state).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveClientMsg {
+    #[serde(rename = "type")]
+    msg_type: String,
+    #[serde(default)]
+    x: f64,
+    #[serde(default)]
+    y: f64,
+    #[serde(default)]
+    buttons: i32,
+}
+
+async fn login_live_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<ServerState>>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_login_live_socket(socket, state))
+}
+
+async fn handle_login_live_socket(mut socket: WebSocket, state: Arc<ServerState>) {
+    if state.cdp.connect_if_needed().await.is_err() {
+        return;
+    }
+
+    // 若尚未打开抖音页，自动注入 Cookie 或打开主页（若已在验证码页则保留现场）
+    let cur = state.cdp.inspect_page_state().await.unwrap_or_default();
+    if !cur.is_captcha && !cur.url.starts_with("https://www.douyin.com") {
+        let db_cookie = state.db.get_cookie().unwrap_or_default();
+        if has_login_cookie(&db_cookie) {
+            let _ = state.cdp.inject_cookie_string(&db_cookie).await;
+        } else {
+            let _ = state.cdp.navigate("https://www.douyin.com/").await;
+        }
+    }
+
+    let mut frame_rx = state.cdp.subscribe_frames();
+    let _ = state.cdp.start_screencast().await;
+
+    // 立即发送首帧截图与当前状态，避免静止画面时白屏等待
+    if let Ok(png) = state.cdp.capture_screenshot_base64().await {
+        let init_frame = serde_json::json!({
+            "type": "frame",
+            "mime": "image/png",
+            "data": png
+        })
+        .to_string();
+        if socket.send(WsMessage::Text(init_frame.into())).await.is_err() {
+            state.cdp.stop_screencast().await;
+            return;
+        }
+    }
+    send_live_status(&mut socket, &state).await;
+
+    let mut status_ticker = tokio::time::interval(std::time::Duration::from_secs(2));
+    status_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            frame_res = frame_rx.recv() => {
+                match frame_res {
+                    Ok(jpeg_b64) => {
+                        let msg = serde_json::json!({
+                            "type": "frame",
+                            "mime": "image/jpeg",
+                            "data": jpeg_b64
+                        }).to_string();
+                        if socket.send(WsMessage::Text(msg.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+            ws_in = socket.recv() => {
+                match ws_in {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        if let Ok(cmd) = serde_json::from_str::<LiveClientMsg>(&text) {
+                            match cmd.msg_type.as_str() {
+                                "mousePressed" => {
+                                    let _ = state.cdp.dispatch_mouse_event("mouseMoved", cmd.x, cmd.y, "none", 0, 0).await;
+                                    let _ = state.cdp.dispatch_mouse_event("mousePressed", cmd.x, cmd.y, "left", 1, 1).await;
+                                }
+                                "mouseMoved" => {
+                                    let btn = if cmd.buttons == 1 { "left" } else { "none" };
+                                    let _ = state.cdp.dispatch_mouse_event("mouseMoved", cmd.x, cmd.y, btn, cmd.buttons, 0).await;
+                                }
+                                "mouseReleased" => {
+                                    let _ = state.cdp.dispatch_mouse_event("mouseReleased", cmd.x, cmd.y, "left", 0, 1).await;
+                                }
+                                "reload" => {
+                                    let cookie = state.cdp.extract_cookie().await.unwrap_or_default();
+                                    let db_cookie = state.db.get_cookie().unwrap_or_default();
+                                    let url = if has_login_cookie(&cookie) || has_login_cookie(&db_cookie) {
+                                        "https://www.douyin.com/user/self"
+                                    } else {
+                                        "https://www.douyin.com/"
+                                    };
+                                    let _ = state.cdp.navigate(url).await;
+                                    if let Ok(png) = state.cdp.capture_screenshot_base64().await {
+                                        let msg = serde_json::json!({
+                                            "type": "frame",
+                                            "mime": "image/png",
+                                            "data": png
+                                        }).to_string();
+                                        let _ = socket.send(WsMessage::Text(msg.into())).await;
+                                    }
+                                    send_live_status(&mut socket, &state).await;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(Ok(WsMessage::Close(_))) | None => break,
+                    _ => {}
+                }
+            }
+            _ = status_ticker.tick() => {
+                if !send_live_status(&mut socket, &state).await {
+                    break;
+                }
+            }
+        }
+    }
+
+    state.cdp.stop_screencast().await;
+}
+
+async fn send_live_status(socket: &mut WebSocket, state: &Arc<ServerState>) -> bool {
+    let page_state = state.cdp.inspect_page_state().await.unwrap_or_default();
+    let cookie = state.cdp.extract_cookie().await.unwrap_or_default();
+    let logged_in = has_login_cookie(&cookie);
+    if logged_in {
+        save_detected_login(state, &cookie).await;
+    }
+    if !page_state.is_captcha {
+        state.update_snapshot(|s| {
+            if s.captcha_required {
+                s.captcha_required = false;
+            }
+        });
+    }
+    let payload = serde_json::json!({
+        "type": "status",
+        "loggedIn": logged_in,
+        "captchaRequired": page_state.is_captcha,
+        "pageTitle": page_state.title,
+        "pageUrl": page_state.url
+    })
+    .to_string();
+    socket.send(WsMessage::Text(payload.into())).await.is_ok()
 }
 
 async fn save_detected_login(state: &Arc<ServerState>, cookie: &str) -> LoginProfile {

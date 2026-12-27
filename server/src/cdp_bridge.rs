@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
 use tokio_tungstenite::tungstenite::Message;
 
 const CDP_PORT: u16 = 9222;
@@ -50,12 +50,14 @@ pub struct CdpBridge {
     on_bridge_msg: BridgeMessageCallback,
     child: Mutex<Option<Child>>,
     session: Mutex<Option<Arc<ActiveCdpSession>>>,
+    frame_tx: broadcast::Sender<String>,
     http: reqwest::Client,
 }
 
 impl CdpBridge {
     pub fn new(config_dir: &Path, on_bridge_msg: BridgeMessageCallback) -> Self {
         let profile_dir = config_dir.join("browser_profile");
+        let (frame_tx, _) = broadcast::channel(8);
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
@@ -65,8 +67,14 @@ impl CdpBridge {
             on_bridge_msg,
             child: Mutex::new(None),
             session: Mutex::new(None),
+            frame_tx,
             http,
         }
+    }
+
+    /// 订阅实时 Screencast 视频帧（JPEG base64）
+    pub fn subscribe_frames(&self) -> broadcast::Receiver<String> {
+        self.frame_tx.subscribe()
     }
 
     fn find_chromium_binary() -> Result<String> {
@@ -172,9 +180,11 @@ impl CdpBridge {
             }
         });
 
-        // 读协程：分发 CDP 命令响应与 Runtime.bindingCalled 桥接事件
+        // 读协程：分发 CDP 命令响应、Runtime.bindingCalled 桥接事件以及 Page.screencastFrame 实时帧
         let pending_reader = pending.clone();
         let cb = self.on_bridge_msg.clone();
+        let frame_tx = self.frame_tx.clone();
+        let ack_sess = sess.clone();
         tokio::spawn(async move {
             while let Some(Ok(msg)) = ws_source.next().await {
                 let Message::Text(txt) = msg else {
@@ -194,7 +204,27 @@ impl CdpBridge {
                     continue;
                 }
 
-                if val.get("method").and_then(|v| v.as_str()) == Some("Runtime.bindingCalled") {
+                let method = val.get("method").and_then(|v| v.as_str());
+                if method == Some("Page.screencastFrame") {
+                    if let Some(params) = val.get("params") {
+                        if let Some(session_id) = params.get("sessionId").and_then(|v| v.as_i64()) {
+                            let ack_id = ack_sess.next_id.fetch_add(1, Ordering::SeqCst);
+                            let ack_msg = json!({
+                                "id": ack_id,
+                                "method": "Page.screencastFrameAck",
+                                "params": { "sessionId": session_id }
+                            })
+                            .to_string();
+                            let _ = ack_sess.tx.send(ack_msg);
+                        }
+                        if let Some(data) = params.get("data").and_then(|v| v.as_str()) {
+                            let _ = frame_tx.send(data.to_string());
+                        }
+                    }
+                    continue;
+                }
+
+                if method == Some("Runtime.bindingCalled") {
                     if let Some(params) = val.get("params") {
                         if params.get("name").and_then(|v| v.as_str()) == Some("__dyCdpSend") {
                             if let Some(payload) = params.get("payload").and_then(|v| v.as_str()) {
@@ -217,6 +247,19 @@ impl CdpBridge {
         self.send_cmd_on(&sess, "Runtime.enable", json!({})).await?;
         self.send_cmd_on(&sess, "Page.enable", json!({})).await?;
         self.send_cmd_on(&sess, "Network.enable", json!({})).await?;
+        // 锁定精确内容视口尺寸为 1280x800 (DPR=1)，消除 --headless=new 浏览器顶栏导致的 Y 坐标偏移
+        let _ = self
+            .send_cmd_on(
+                &sess,
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": 1280,
+                    "height": 800,
+                    "deviceScaleFactor": 1,
+                    "mobile": false
+                }),
+            )
+            .await;
 
         // 基于真实 Chromium 内核版本动态生成不含 Headless 标识的 UA，避免版本号与 Client Hints 冲突
         if let Ok(ver_info) = self.send_cmd_on(&sess, "Browser.getVersion", json!({})).await {
@@ -456,6 +499,76 @@ impl CdpBridge {
         // 注入完 Cookie 后导航至已登录个人页（比 /discover 精选页更少触发风控验证码）
         let _ = self.navigate("https://www.douyin.com/user/self").await;
         Ok(count)
+    }
+
+    /// 启动 CDP 实时 Screencast 推帧（用于 WebUI 实时低延迟观看与流畅拖动滑块）
+    pub async fn start_screencast(&self) -> Result<()> {
+        let sess = self.ensure_connected().await?;
+        let _ = self
+            .send_cmd_on(
+                &sess,
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": 1280,
+                    "height": 800,
+                    "deviceScaleFactor": 1,
+                    "mobile": false
+                }),
+            )
+            .await;
+        let _ = self.send_cmd_on(&sess, "Page.stopScreencast", json!({})).await;
+        self.send_cmd_on(
+            &sess,
+            "Page.startScreencast",
+            json!({
+                "format": "jpeg",
+                "quality": 78,
+                "maxWidth": 1280,
+                "maxHeight": 800,
+                "everyNthFrame": 1
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 停止实时 Screencast 推帧
+    pub async fn stop_screencast(&self) {
+        if let Ok(sess) = self.ensure_connected().await {
+            let _ = self.send_cmd_on(&sess, "Page.stopScreencast", json!({})).await;
+        }
+    }
+
+    /// 实时透传单次底层鼠标事件（mousePressed / mouseMoved / mouseReleased），实现真正跟手拖动
+    pub async fn dispatch_mouse_event(
+        &self,
+        event_type: &str,
+        x: f64,
+        y: f64,
+        button: &str,
+        buttons: i32,
+        click_count: i32,
+    ) -> Result<()> {
+        let sess = self.ensure_connected().await?;
+        let mut params = json!({
+            "type": event_type,
+            "x": x,
+            "y": y,
+            "buttons": buttons,
+        });
+        if !button.is_empty() && button != "none" {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("button".to_string(), json!(button));
+            }
+        }
+        if click_count > 0 {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("clickCount".to_string(), json!(click_count));
+            }
+        }
+        self.send_cmd_on(&sess, "Input.dispatchMouseEvent", params)
+            .await?;
+        Ok(())
     }
 
     /// 截取当前浏览器画面（PNG base64），用于在 WebUI 中展示扫码或安全验证界面

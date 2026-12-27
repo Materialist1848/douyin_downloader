@@ -6,7 +6,7 @@ edition = "2021"
 [dependencies]
 douyin-core = { path = "../core" }
 anyhow = "1"
-axum = { version = "0.8", features = ["json"] }
+axum = { version = "0.8", features = ["json", "ws"] }
 chrono = { version = "0.4", features = ["serde"] }
 futures-util = "0.3"
 rand = "0.8"

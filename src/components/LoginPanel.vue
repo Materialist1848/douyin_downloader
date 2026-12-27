@@ -13,20 +13,16 @@ const emit = defineEmits<{
   (e: "refresh"): void;
 }>();
 
-// Docker WebUI 实时浏览器画面状态（支持扫码登录与手动滑块过验证）
+// Docker WebUI 实时交互画面状态（WebSocket Screencast + 实时鼠标事件透传，支持直接按住拖动滑块）
 const qrLoading = ref(false);
-const qrImageBase64 = ref("");
+const qrImageSrc = ref("");
 const qrCaptchaRequired = ref(false);
 const qrPageTitle = ref("");
+const liveConnected = ref(false);
 const qrImgEl = ref<HTMLImageElement | null>(null);
-const dragState = ref<{
-  active: boolean;
-  startX: number;
-  startY: number;
-  curX: number;
-  curY: number;
-} | null>(null);
-let pollTimer: number | null = null;
+let liveWs: WebSocket | null = null;
+let isPointerDown = false;
+let lastMoveSentAt = 0;
 
 // 手动粘贴 Cookie 状态
 const showCookieInput = ref(false);
@@ -36,15 +32,21 @@ const cookieSubmitting = ref(false);
 // 导入 config.json 免登录
 const configFileInput = ref<HTMLInputElement | null>(null);
 
-function stopQrPolling() {
-  if (pollTimer) {
-    window.clearInterval(pollTimer);
-    pollTimer = null;
+function closeLiveSocket() {
+  isPointerDown = false;
+  liveConnected.value = false;
+  if (liveWs) {
+    try {
+      liveWs.close();
+    } catch {
+      // ignore
+    }
+    liveWs = null;
   }
 }
 
 onUnmounted(() => {
-  stopQrPolling();
+  closeLiveSocket();
 });
 
 async function openLogin() {
@@ -58,76 +60,77 @@ async function openLogin() {
     return;
   }
 
-  // Docker WebUI：打开内置 Headless Chromium 并拉取实时画面（支持扫码或手动拖动滑块过验证）
+  // Docker WebUI：建立 WebSocket 实时画面与鼠标交互通道
+  closeLiveSocket();
   qrLoading.value = true;
   try {
-    const res = await api.openLoginQr();
-    qrImageBase64.value = res.imageBase64;
-    qrCaptchaRequired.value = Boolean(res.captchaRequired);
-    qrPageTitle.value = res.pageTitle || "";
-    if (res.captchaRequired) {
-      emit("toast", "检测到抖音安全验证（验证码中间页），请在下方画面直接按住滑块拖动完成验证");
-    } else if (res.loggedIn) {
-      emit("toast", "容器浏览器已登录且页面正常（如需检查或处理验证可直接在画面操作）");
-      emit("refresh");
-    } else {
-      emit("toast", "已加载抖音页面，请用手机抖音扫码或点击右上角登录（画面每 3 秒自动刷新）");
-    }
-    stopQrPolling();
-    pollTimer = window.setInterval(async () => {
-      if (dragState.value?.active) return;
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = `${proto}//${window.location.host}/api/login/live`;
+    const ws = new WebSocket(wsUrl);
+    liveWs = ws;
+
+    ws.onopen = () => {
+      liveConnected.value = true;
+      qrLoading.value = false;
+    };
+
+    ws.onmessage = (ev) => {
       try {
-        const snap = await api.getLoginScreenshot();
-        const prevCaptcha = qrCaptchaRequired.value;
-        qrImageBase64.value = snap.imageBase64;
-        qrCaptchaRequired.value = Boolean(snap.captchaRequired);
-        qrPageTitle.value = snap.pageTitle || "";
-        if (prevCaptcha && !snap.captchaRequired) {
-          emit("toast", "安全验证已通过！现在可以回到概览页点击「立即全量/增量同步」");
-          emit("refresh");
-        } else if (!props.login.loggedIn && snap.loggedIn && !snap.captchaRequired) {
-          stopQrPolling();
-          qrImageBase64.value = "";
-          emit("toast", "扫码登录成功！登录凭证已自动保存到 /config/config.json");
-          emit("refresh");
+        const msg = JSON.parse(String(ev.data || "{}"));
+        if (msg.type === "frame" && msg.data) {
+          const mime = msg.mime || "image/jpeg";
+          qrImageSrc.value = `data:${mime};base64,${msg.data}`;
+          qrLoading.value = false;
+        } else if (msg.type === "status") {
+          const prevCaptcha = qrCaptchaRequired.value;
+          qrCaptchaRequired.value = Boolean(msg.captchaRequired);
+          qrPageTitle.value = msg.pageTitle || "";
+          if (prevCaptcha && !msg.captchaRequired) {
+            emit("toast", "安全验证已通过！现在可以回到概览页点击「立即全量/增量同步」");
+            emit("refresh");
+          } else if (!props.login.loggedIn && msg.loggedIn && !msg.captchaRequired) {
+            emit("toast", "扫码登录成功！登录凭证已自动保存到 /config/config.json");
+            emit("refresh");
+          }
         }
       } catch {
-        // 忽略单次轮询超时
+        // 忽略单帧解析错误
       }
-    }, 3000);
+    };
+
+    ws.onerror = () => {
+      qrLoading.value = false;
+      emit("toast", "实时画面连接异常，请点击「打开内置浏览器画面」重试");
+    };
+
+    ws.onclose = () => {
+      if (liveWs === ws) {
+        liveWs = null;
+      }
+      liveConnected.value = false;
+      isPointerDown = false;
+      qrLoading.value = false;
+    };
   } catch (e) {
-    emit("toast", `启动容器浏览器失败：${String(e)}`);
-  } finally {
     qrLoading.value = false;
+    emit("toast", `启动实时交互画面失败：${String(e)}`);
   }
 }
 
 async function reloadBrowserPage() {
-  qrLoading.value = true;
-  try {
-    const snap = await api.reloadLoginPage();
-    qrImageBase64.value = snap.imageBase64;
-    qrCaptchaRequired.value = Boolean(snap.captchaRequired);
-    qrPageTitle.value = snap.pageTitle || "";
-    emit(
-      "toast",
-      snap.captchaRequired
-        ? "已重载页面（仍需完成安全验证，请拖动下方滑块）"
-        : "已重新加载抖音页面"
-    );
-    emit("refresh");
-  } catch (e) {
-    emit("toast", String(e));
-  } finally {
-    qrLoading.value = false;
+  if (liveWs && liveWs.readyState === WebSocket.OPEN) {
+    liveWs.send(JSON.stringify({ type: "reload" }));
+    emit("toast", "正在重新加载抖音页面...");
+    return;
   }
+  await openLogin();
 }
 
 async function refreshQrOnce() {
   qrLoading.value = true;
   try {
     const snap = await api.getLoginScreenshot();
-    qrImageBase64.value = snap.imageBase64;
+    qrImageSrc.value = `data:image/png;base64,${snap.imageBase64}`;
     qrCaptchaRequired.value = Boolean(snap.captchaRequired);
     qrPageTitle.value = snap.pageTitle || "";
     if (snap.loggedIn && !snap.captchaRequired) {
@@ -141,91 +144,64 @@ async function refreshQrOnce() {
   }
 }
 
-function getRelativePoint(ev: PointerEvent): { px: number; py: number; cdpX: number; cdpY: number } | null {
+/** 按图片真实像素分辨率（naturalWidth × naturalHeight）精准换算为容器内浏览器的视口坐标，零偏移 */
+function toCdpPoint(ev: PointerEvent): { x: number; y: number } | null {
   const img = qrImgEl.value;
   if (!img) return null;
   const rect = img.getBoundingClientRect();
   if (!rect.width || !rect.height) return null;
+  const natW = img.naturalWidth || 1280;
+  const natH = img.naturalHeight || 800;
   const px = Math.max(0, Math.min(rect.width, ev.clientX - rect.left));
   const py = Math.max(0, Math.min(rect.height, ev.clientY - rect.top));
   return {
-    px,
-    py,
-    cdpX: (px / rect.width) * 1280,
-    cdpY: (py / rect.height) * 820,
+    x: (px / rect.width) * natW,
+    y: (py / rect.height) * natH,
   };
+}
+
+function sendLiveMouse(type: string, x: number, y: number, buttons = 0) {
+  if (liveWs && liveWs.readyState === WebSocket.OPEN) {
+    liveWs.send(JSON.stringify({ type, x, y, buttons }));
+  }
 }
 
 function handlePointerDown(ev: PointerEvent) {
-  if (ev.button !== 0 || qrLoading.value) return;
-  const pt = getRelativePoint(ev);
+  if (ev.button !== 0) return;
+  ev.preventDefault();
+  const pt = toCdpPoint(ev);
   if (!pt) return;
+  isPointerDown = true;
+  lastMoveSentAt = performance.now();
   (ev.currentTarget as HTMLElement)?.setPointerCapture?.(ev.pointerId);
-  dragState.value = {
-    active: true,
-    startX: pt.px,
-    startY: pt.py,
-    curX: pt.px,
-    curY: pt.py,
-  };
+  sendLiveMouse("mousePressed", pt.x, pt.y, 1);
 }
 
 function handlePointerMove(ev: PointerEvent) {
-  if (!dragState.value?.active) return;
-  const pt = getRelativePoint(ev);
+  if (!isPointerDown) return;
+  ev.preventDefault();
+  const now = performance.now();
+  if (now - lastMoveSentAt < 22) return;
+  lastMoveSentAt = now;
+  const pt = toCdpPoint(ev);
   if (!pt) return;
-  dragState.value.curX = pt.px;
-  dragState.value.curY = pt.py;
+  sendLiveMouse("mouseMoved", pt.x, pt.y, 1);
 }
 
-async function handlePointerUp(ev: PointerEvent) {
-  const ds = dragState.value;
-  if (!ds?.active) return;
-  dragState.value = null;
-  const img = qrImgEl.value;
-  if (!img) return;
-  const rect = img.getBoundingClientRect();
-  if (!rect.width || !rect.height) return;
-
-  const pt = getRelativePoint(ev);
-  const endPx = pt ? pt.px : ds.curX;
-  const endPy = pt ? pt.py : ds.curY;
-  const dist = Math.hypot(endPx - ds.startX, endPy - ds.startY);
-
-  const sx = (ds.startX / rect.width) * 1280;
-  const sy = (ds.startY / rect.height) * 820;
-  const ex = (endPx / rect.width) * 1280;
-  const ey = (endPy / rect.height) * 820;
-
-  qrLoading.value = true;
-  try {
-    const prevCaptcha = qrCaptchaRequired.value;
-    const snap =
-      dist >= 6
-        ? await api.dragLoginPage(sx, sy, ex, ey)
-        : await api.clickLoginPage(ex, ey);
-    qrImageBase64.value = snap.imageBase64;
-    qrCaptchaRequired.value = Boolean(snap.captchaRequired);
-    qrPageTitle.value = snap.pageTitle || "";
-    if (prevCaptcha && !snap.captchaRequired) {
-      emit("toast", "安全验证已通过！现在可以回到概览页点击「立即全量/增量同步」");
-      emit("refresh");
-    } else if (!props.login.loggedIn && snap.loggedIn && !snap.captchaRequired) {
-      stopQrPolling();
-      qrImageBase64.value = "";
-      emit("toast", "登录成功！");
-      emit("refresh");
-    }
-  } catch (e) {
-    emit("toast", String(e));
-  } finally {
-    qrLoading.value = false;
+function handlePointerUp(ev: PointerEvent) {
+  if (!isPointerDown) return;
+  ev.preventDefault();
+  isPointerDown = false;
+  const pt = toCdpPoint(ev);
+  if (pt) {
+    sendLiveMouse("mouseMoved", pt.x, pt.y, 1);
+    sendLiveMouse("mouseReleased", pt.x, pt.y, 0);
   }
 }
 
 async function hideLogin() {
-  stopQrPolling();
-  qrImageBase64.value = "";
+  closeLiveSocket();
+  qrImageSrc.value = "";
   await api.hideDouyinWindow();
 }
 
@@ -233,8 +209,6 @@ async function checkLogin() {
   try {
     const profile = await api.checkLoginStatus();
     if (profile.loggedIn) {
-      stopQrPolling();
-      qrImageBase64.value = "";
       emit("toast", `检测到已登录：${profile.nickname}，会话已自动备份至 config.json`);
       emit("refresh");
     } else {
@@ -289,8 +263,8 @@ async function handleConfigFileChange(ev: Event) {
 
 async function clearLogin() {
   try {
-    stopQrPolling();
-    qrImageBase64.value = "";
+    closeLiveSocket();
+    qrImageSrc.value = "";
     await api.clearLoginProfile();
     emit("toast", "已清除登录状态记录");
     emit("refresh");
@@ -359,60 +333,53 @@ async function clearLogin() {
         @change="handleConfigFileChange"
       />
 
-      <!-- Docker WebUI 内嵌扫码/过验证实时画面（支持点击与按住拖动滑块） -->
-      <div v-if="runtime.mode === 'docker' && qrImageBase64" style="margin-top: 16px;">
+      <!-- Docker WebUI 实时互动浏览器画面（直接按住滑块实时拖动，无虚线） -->
+      <div v-if="runtime.mode === 'docker' && qrImageSrc" style="margin-top: 16px;">
         <div
           v-if="qrCaptchaRequired"
           style="margin-bottom: 10px; padding: 10px 12px; border-radius: 8px; background: #fff7ed; border: 1px solid #fdba74; color: #9a3412; font-size: 13px;"
         >
           <strong>检测到抖音安全验证（{{ qrPageTitle || "验证码中间页" }}）：</strong>
-          请直接在下方画面上<strong>按住滑块按钮向右拖动到缺口位置松手</strong>，通过后会自动恢复正常。
+          请直接在下方实时画面上<strong>按住滑块按钮向右拖动</strong>，拼图块会实时跟随你的鼠标移动，对齐缺口后松手即可。
         </div>
         <div
           style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; gap: 8px; flex-wrap: wrap;"
         >
           <span style="font-size: 13px; color: var(--text-muted);">
-            容器内抖音实时画面（支持<strong>点击</strong>与<strong>鼠标按住拖动滑块</strong>）：
+            <span
+              class="badge"
+              :class="liveConnected ? 'badge-green' : 'badge-amber'"
+              style="margin-right: 6px;"
+            >
+              {{ liveConnected ? "实时互动已连接" : "重连中" }}
+            </span>
+            直接像操作远程桌面一样点击或按住滑块拖动即可：
           </span>
           <div class="btn-group">
             <button class="btn btn-sm" :disabled="qrLoading" @click="reloadBrowserPage">
               重新加载抖音
             </button>
             <button class="btn btn-sm" :disabled="qrLoading" @click="refreshQrOnce">
-              刷新画面
+              刷新一帧
             </button>
             <button class="btn btn-sm" @click="hideLogin">关闭画面</button>
           </div>
         </div>
         <div
-          style="position: relative; display: inline-block; width: 100%; max-width: 860px; user-select: none; touch-action: none;"
+          style="display: inline-block; width: 100%; max-width: 960px; user-select: none; touch-action: none;"
           @pointerdown="handlePointerDown"
           @pointermove="handlePointerMove"
           @pointerup="handlePointerUp"
+          @pointercancel="handlePointerUp"
+          @dragstart.prevent
         >
           <img
             ref="qrImgEl"
-            :src="`data:image/png;base64,${qrImageBase64}`"
+            :src="qrImageSrc"
             alt="容器内抖音实时画面"
             draggable="false"
-            style="display: block; width: 100%; border-radius: 8px; border: 1px solid var(--border); cursor: crosshair; user-select: none; -webkit-user-drag: none;"
+            style="display: block; width: 100%; border-radius: 8px; border: 1px solid var(--border); cursor: pointer; user-select: none; -webkit-user-drag: none;"
           />
-          <svg
-            v-if="dragState?.active"
-            style="position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none;"
-          >
-            <line
-              :x1="dragState.startX"
-              :y1="dragState.startY"
-              :x2="dragState.curX"
-              :y2="dragState.curY"
-              stroke="#2563eb"
-              stroke-width="3"
-              stroke-dasharray="6 4"
-            />
-            <circle :cx="dragState.startX" :cy="dragState.startY" r="6" fill="#2563eb" />
-            <circle :cx="dragState.curX" :cy="dragState.curY" r="6" fill="#16a34a" />
-          </svg>
         </div>
       </div>
 
