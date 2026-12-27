@@ -14,7 +14,26 @@ use tokio_tungstenite::tungstenite::Message;
 
 const CDP_PORT: u16 = 9222;
 const BRIDGE_MSG_PREFIX: &str = "__DY_BRIDGE__:";
-const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/// 页面基本状态（用于判断是否落入抖音「验证码中间页」）
+#[derive(Debug, Clone, Default)]
+pub struct PageStateInfo {
+    pub url: String,
+    pub title: String,
+    pub is_captcha: bool,
+}
+
+/// 轻量隐藏自动化特征，避免 Headless 环境下 `navigator.webdriver === true` 误触发验证中间页
+const STEALTH_INIT_SCRIPT: &str = r#"
+(function () {
+  try {
+    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+  } catch (_) {}
+  try {
+    Object.defineProperty(navigator, 'languages', { get: () => ['zh-CN', 'zh', 'en'] });
+  } catch (_) {}
+})();
+"#;
 
 /// 供上层回调的桥接消息处理器
 pub type BridgeMessageCallback = Arc<dyn Fn(String) + Send + Sync>;
@@ -72,14 +91,14 @@ impl CdpBridge {
         ))
     }
 
-    /// 公开方法：确保浏览器已启动并连上 CDP
-    pub async fn connect_if_needed(&self, initial_url: &str) -> Result<()> {
-        let _ = self.ensure_connected(initial_url).await?;
+    /// 公开方法：确保浏览器已启动并连上 CDP（首次启动保持空白页，绝不在注入 Cookie 前裸连抖音）
+    pub async fn connect_if_needed(&self) -> Result<()> {
+        let _ = self.ensure_connected().await?;
         Ok(())
     }
 
     /// 内部方法：确保 Headless Chromium 已运行且 CDP WebSocket 已连上并注入同源脚本
-    async fn ensure_connected(&self, initial_url: &str) -> Result<Arc<ActiveCdpSession>> {
+    async fn ensure_connected(&self) -> Result<Arc<ActiveCdpSession>> {
         {
             let guard = self.session.lock().await;
             if let Some(ref s) = *guard {
@@ -89,7 +108,7 @@ impl CdpBridge {
             }
         }
 
-        // 启动 Chromium（若尚未运行或已退出）
+        // 启动 Chromium（若尚未运行或已退出）：统一先打开 about:blank，待注入 Cookie 后再访问抖音
         {
             let mut child_guard = self.child.lock().await;
             let need_spawn = match child_guard.as_mut() {
@@ -117,8 +136,7 @@ impl CdpBridge {
                         &format!("--remote-debugging-port={}", CDP_PORT),
                         "--remote-debugging-address=127.0.0.1",
                         &format!("--user-data-dir={}", self.profile_dir.to_string_lossy()),
-                        &format!("--user-agent={}", DEFAULT_UA),
-                        initial_url,
+                        "about:blank",
                     ])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -199,10 +217,34 @@ impl CdpBridge {
         self.send_cmd_on(&sess, "Runtime.enable", json!({})).await?;
         self.send_cmd_on(&sess, "Page.enable", json!({})).await?;
         self.send_cmd_on(&sess, "Network.enable", json!({})).await?;
+
+        // 基于真实 Chromium 内核版本动态生成不含 Headless 标识的 UA，避免版本号与 Client Hints 冲突
+        if let Ok(ver_info) = self.send_cmd_on(&sess, "Browser.getVersion", json!({})).await {
+            if let Some(raw_ua) = ver_info.get("userAgent").and_then(|v| v.as_str()) {
+                let clean_ua = raw_ua.replace("HeadlessChrome/", "Chrome/");
+                let _ = self
+                    .send_cmd_on(
+                        &sess,
+                        "Emulation.setUserAgentOverride",
+                        json!({
+                            "userAgent": clean_ua,
+                            "acceptLanguage": "zh-CN,zh;q=0.9"
+                        }),
+                    )
+                    .await;
+            }
+        }
+
         self.send_cmd_on(
             &sess,
             "Runtime.addBinding",
             json!({ "name": "__dyCdpSend" }),
+        )
+        .await?;
+        self.send_cmd_on(
+            &sess,
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": STEALTH_INIT_SCRIPT }),
         )
         .await?;
         self.send_cmd_on(
@@ -272,10 +314,10 @@ impl CdpBridge {
 
     /// 导航页面到指定抖音地址并重新确保工作脚本存在
     pub async fn navigate(&self, url: &str) -> Result<()> {
-        let sess = self.ensure_connected(url).await?;
+        let sess = self.ensure_connected().await?;
         self.send_cmd_on(&sess, "Page.navigate", json!({ "url": url }))
             .await?;
-        tokio::time::sleep(Duration::from_millis(1800)).await;
+        tokio::time::sleep(Duration::from_millis(2400)).await;
         let _ = self
             .send_cmd_on(
                 &sess,
@@ -288,7 +330,7 @@ impl CdpBridge {
 
     /// 在当前抖音同源页面执行脚本
     pub async fn eval(&self, expression: &str) -> Result<()> {
-        let sess = self.ensure_connected("https://www.douyin.com/discover").await?;
+        let sess = self.ensure_connected().await?;
         // 每次执行前确保工作脚本已挂载（防止页面刷新后丢失）
         let _ = self
             .send_cmd_on(
@@ -306,9 +348,53 @@ impl CdpBridge {
         Ok(())
     }
 
+    /// 检查当前浏览器页面 URL、标题以及是否停留在抖音「验证码中间页」
+    pub async fn inspect_page_state(&self) -> Result<PageStateInfo> {
+        let sess = self.ensure_connected().await?;
+        let expr = r#"
+        (function () {
+          var title = String(document.title || '');
+          var url = String(location.href || '');
+          var hasCaptchaDom = Boolean(
+            document.querySelector('iframe[src*="verifycenter"], iframe[src*="captcha"], #captcha_container, .captcha_verify_container, #secsdk-captcha-drag-wrapper')
+          );
+          var isCaptcha = hasCaptchaDom || title.indexOf('验证码') !== -1 || title.indexOf('安全验证') !== -1;
+          return JSON.stringify({ url: url, title: title, isCaptcha: isCaptcha });
+        })()
+        "#;
+        let res = self
+            .send_cmd_on(
+                &sess,
+                "Runtime.evaluate",
+                json!({ "expression": expr, "returnByValue": true }),
+            )
+            .await?;
+        let raw = res
+            .pointer("/result/value")
+            .and_then(|v| v.as_str())
+            .unwrap_or("{}");
+        let parsed: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+        Ok(PageStateInfo {
+            url: parsed
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            title: parsed
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            is_captcha: parsed
+                .get("isCaptcha")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        })
+    }
+
     /// 从 Chromium 读取当前抖音域的完整 Cookie 字符串
     pub async fn extract_cookie(&self) -> Result<String> {
-        let sess = self.ensure_connected("https://www.douyin.com/discover").await?;
+        let sess = self.ensure_connected().await?;
         let res = self
             .send_cmd_on(
                 &sess,
@@ -333,12 +419,12 @@ impl CdpBridge {
         Ok(joined)
     }
 
-    /// 将从 `config.json` 或手动粘贴的 Cookie 字符串注入到容器内 Chromium（实现导入 config 免重新扫码登录！）
+    /// 将从 `config.json` 或手动粘贴的 Cookie 字符串注入到容器内 Chromium（在空白页先注入再打开抖音，最大程度避免触发验证码中间页）
     pub async fn inject_cookie_string(&self, cookie_str: &str) -> Result<usize> {
         if cookie_str.trim().is_empty() {
             return Ok(0);
         }
-        let sess = self.ensure_connected("https://www.douyin.com/discover").await?;
+        let sess = self.ensure_connected().await?;
         let mut count = 0usize;
         for pair in cookie_str.split(';') {
             let trimmed = pair.trim();
@@ -351,29 +437,30 @@ impl CdpBridge {
             if name.is_empty() {
                 continue;
             }
-            let _ = self
-                .send_cmd_on(
-                    &sess,
-                    "Network.setCookie",
-                    json!({
-                        "name": name,
-                        "value": value,
-                        "domain": ".douyin.com",
-                        "path": "/",
-                        "secure": true
-                    }),
-                )
-                .await;
+            let mut payload = json!({
+                "name": name,
+                "value": value,
+                "url": "https://www.douyin.com/",
+                "path": "/",
+                "secure": true
+            });
+            // `__Host-` 前缀 Cookie 按规范不能设置 domain，其余挂到 `.douyin.com` 全子域共享
+            if !name.starts_with("__Host-") {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("domain".to_string(), json!(".douyin.com"));
+                }
+            }
+            let _ = self.send_cmd_on(&sess, "Network.setCookie", payload).await;
             count += 1;
         }
-        // 刷新一次抖音轻量页使注入的 Cookie 与 bdms 签名上下文生效
-        let _ = self.navigate("https://www.douyin.com/discover").await;
+        // 注入完 Cookie 后导航至已登录个人页（比 /discover 精选页更少触发风控验证码）
+        let _ = self.navigate("https://www.douyin.com/user/self").await;
         Ok(count)
     }
 
-    /// 截取当前浏览器画面（PNG base64），用于在 WebUI 中直接展示抖音登录二维码供手机扫码
+    /// 截取当前浏览器画面（PNG base64），用于在 WebUI 中展示扫码或安全验证界面
     pub async fn capture_screenshot_base64(&self) -> Result<String> {
-        let sess = self.ensure_connected("https://www.douyin.com/").await?;
+        let sess = self.ensure_connected().await?;
         let res = self
             .send_cmd_on(
                 &sess,
@@ -388,9 +475,16 @@ impl CdpBridge {
         Ok(data.to_string())
     }
 
-    /// 在浏览器画面指定坐标模拟一次鼠标点击（便于用户在 WebUI 扫码界面中点开登录弹窗或切换验证码）
+    /// 在浏览器画面指定坐标模拟一次鼠标点击
     pub async fn click_at(&self, x: f64, y: f64) -> Result<()> {
-        let sess = self.ensure_connected("https://www.douyin.com/").await?;
+        let sess = self.ensure_connected().await?;
+        let _ = self
+            .send_cmd_on(
+                &sess,
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseMoved", "x": x, "y": y }),
+            )
+            .await;
         for ev_type in ["mousePressed", "mouseReleased"] {
             let _ = self
                 .send_cmd_on(
@@ -406,6 +500,73 @@ impl CdpBridge {
                 )
                 .await;
         }
+        Ok(())
+    }
+
+    /// 忠实执行用户在 WebUI 画面上的鼠标拖拽操作（便于用户手动完成滑块安全验证）
+    pub async fn drag(&self, start_x: f64, start_y: f64, end_x: f64, end_y: f64) -> Result<()> {
+        let sess = self.ensure_connected().await?;
+        let _ = self
+            .send_cmd_on(
+                &sess,
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseMoved", "x": start_x, "y": start_y }),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = self
+            .send_cmd_on(
+                &sess,
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mousePressed",
+                    "x": start_x,
+                    "y": start_y,
+                    "button": "left",
+                    "buttons": 1,
+                    "clickCount": 1
+                }),
+            )
+            .await;
+
+        let steps = 20usize;
+        for i in 1..=steps {
+            let t = i as f64 / steps as f64;
+            // 平滑缓出插值，贴近真实手动拖拽移动
+            let ease = 1.0 - (1.0 - t).powi(2);
+            let cur_x = start_x + (end_x - start_x) * ease;
+            let cur_y = start_y + (end_y - start_y) * t;
+            let _ = self
+                .send_cmd_on(
+                    &sess,
+                    "Input.dispatchMouseEvent",
+                    json!({
+                        "type": "mouseMoved",
+                        "x": cur_x,
+                        "y": cur_y,
+                        "button": "left",
+                        "buttons": 1
+                    }),
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(16)).await;
+        }
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = self
+            .send_cmd_on(
+                &sess,
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseReleased",
+                    "x": end_x,
+                    "y": end_y,
+                    "button": "left",
+                    "buttons": 0,
+                    "clickCount": 1
+                }),
+            )
+            .await;
         Ok(())
     }
 }

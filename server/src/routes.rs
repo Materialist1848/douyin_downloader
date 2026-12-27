@@ -40,8 +40,10 @@ pub fn build_router(state: Arc<ServerState>, static_dir: PathBuf) -> Router {
         .route("/events", get(sse_events))
         .route("/login/profile", get(get_login_profile))
         .route("/login/open", post(open_login_qr))
+        .route("/login/reload", post(reload_login_page))
         .route("/login/screenshot", get(get_login_screenshot))
         .route("/login/click", post(click_login_page))
+        .route("/login/drag", post(drag_login_page))
         .route("/login/check", post(check_login_status))
         .route("/login/cookie", post(import_cookie_direct))
         .route("/login/clear", post(clear_login_profile))
@@ -112,46 +114,76 @@ async fn get_login_profile(State(state): State<Arc<ServerState>>) -> ApiResult<L
 struct ScreenshotResp {
     image_base64: String,
     logged_in: bool,
+    captcha_required: bool,
+    page_title: String,
+    page_url: String,
+}
+
+async fn build_screenshot_resp(state: &Arc<ServerState>) -> ApiResult<ScreenshotResp> {
+    let img = state
+        .cdp
+        .capture_screenshot_base64()
+        .await
+        .map_err(err_500)?;
+    let page_state = state.cdp.inspect_page_state().await.unwrap_or_default();
+    let cookie = state.cdp.extract_cookie().await.unwrap_or_default();
+    let logged_in = has_login_cookie(&cookie);
+    if logged_in {
+        save_detected_login(state, &cookie).await;
+    }
+    if !page_state.is_captcha {
+        state.update_snapshot(|s| {
+            if s.captcha_required {
+                s.captcha_required = false;
+            }
+        });
+    }
+    Ok(Json(ScreenshotResp {
+        image_base64: img,
+        logged_in,
+        captcha_required: page_state.is_captcha,
+        page_title: page_state.title,
+        page_url: page_state.url,
+    }))
 }
 
 async fn open_login_qr(State(state): State<Arc<ServerState>>) -> ApiResult<ScreenshotResp> {
-    state
-        .cdp
-        .navigate("https://www.douyin.com/")
-        .await
-        .map_err(err_500)?;
-    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-    let img = state
-        .cdp
-        .capture_screenshot_base64()
-        .await
-        .map_err(err_500)?;
-    let cookie = state.cdp.extract_cookie().await.unwrap_or_default();
-    let logged_in = has_login_cookie(&cookie);
-    if logged_in {
-        save_detected_login(&state, &cookie).await;
+    state.cdp.connect_if_needed().await.map_err(err_500)?;
+    let cur = state.cdp.inspect_page_state().await.unwrap_or_default();
+    // 如果当前正停留在验证码中间页，保留现场直接截图，避免刷新把验证码冲掉
+    if !cur.is_captcha {
+        let on_douyin = cur.url.starts_with("https://www.douyin.com");
+        if !on_douyin {
+            let db_cookie = state.db.get_cookie().unwrap_or_default();
+            if has_login_cookie(&db_cookie) {
+                let _ = state.cdp.inject_cookie_string(&db_cookie).await;
+            } else {
+                state
+                    .cdp
+                    .navigate("https://www.douyin.com/")
+                    .await
+                    .map_err(err_500)?;
+            }
+        }
     }
-    Ok(Json(ScreenshotResp {
-        image_base64: img,
-        logged_in,
-    }))
+    build_screenshot_resp(&state).await
+}
+
+async fn reload_login_page(State(state): State<Arc<ServerState>>) -> ApiResult<ScreenshotResp> {
+    state.cdp.connect_if_needed().await.map_err(err_500)?;
+    let cookie = state.cdp.extract_cookie().await.unwrap_or_default();
+    let db_cookie = state.db.get_cookie().unwrap_or_default();
+    let target_url = if has_login_cookie(&cookie) || has_login_cookie(&db_cookie) {
+        "https://www.douyin.com/user/self"
+    } else {
+        "https://www.douyin.com/"
+    };
+    state.cdp.navigate(target_url).await.map_err(err_500)?;
+    build_screenshot_resp(&state).await
 }
 
 async fn get_login_screenshot(State(state): State<Arc<ServerState>>) -> ApiResult<ScreenshotResp> {
-    let img = state
-        .cdp
-        .capture_screenshot_base64()
-        .await
-        .map_err(err_500)?;
-    let cookie = state.cdp.extract_cookie().await.unwrap_or_default();
-    let logged_in = has_login_cookie(&cookie);
-    if logged_in {
-        save_detected_login(&state, &cookie).await;
-    }
-    Ok(Json(ScreenshotResp {
-        image_base64: img,
-        logged_in,
-    }))
+    build_screenshot_resp(&state).await
 }
 
 #[derive(Deserialize)]
@@ -166,7 +198,29 @@ async fn click_login_page(
 ) -> ApiResult<ScreenshotResp> {
     state.cdp.click_at(req.x, req.y).await.map_err(err_500)?;
     tokio::time::sleep(std::time::Duration::from_millis(900)).await;
-    get_login_screenshot(State(state)).await
+    build_screenshot_resp(&state).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DragReq {
+    start_x: f64,
+    start_y: f64,
+    end_x: f64,
+    end_y: f64,
+}
+
+async fn drag_login_page(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<DragReq>,
+) -> ApiResult<ScreenshotResp> {
+    state
+        .cdp
+        .drag(req.start_x, req.start_y, req.end_x, req.end_y)
+        .await
+        .map_err(err_500)?;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    build_screenshot_resp(&state).await
 }
 
 async fn save_detected_login(state: &Arc<ServerState>, cookie: &str) -> LoginProfile {
@@ -193,8 +247,6 @@ async fn check_login_status(State(state): State<Arc<ServerState>>) -> ApiResult<
     let cookie = state.cdp.extract_cookie().await.unwrap_or_default();
     if has_login_cookie(&cookie) {
         let profile = save_detected_login(&state, &cookie).await;
-        // 登录成功后切回轻量静音页节省容器内存
-        let _ = state.cdp.navigate("https://www.douyin.com/discover").await;
         return Ok(Json(profile));
     }
     state.db.get_login_profile().map(Json).map_err(err_500)

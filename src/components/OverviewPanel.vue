@@ -59,10 +59,20 @@ async function handleStopSync() {
 }
 
 async function handleOpenCaptchaWindow() {
+  if (props.runtime.mode === "docker") {
+    emit("goto-login");
+    emit("toast", "请点击「打开内置浏览器画面（扫码 / 过验证）」手动拖动滑块完成验证");
+    return;
+  }
   await api.openDouyinLoginWindow();
 }
 
 async function handleResumeCaptcha() {
+  if (props.runtime.mode === "docker") {
+    await api.startSyncNow();
+    emit("toast", "已重新启动同步任务");
+    return;
+  }
   await api.resumeAfterCaptcha();
   emit("toast", "已恢复同步任务");
 }

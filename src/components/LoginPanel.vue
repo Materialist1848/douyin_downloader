@@ -13,10 +13,19 @@ const emit = defineEmits<{
   (e: "refresh"): void;
 }>();
 
-// Docker WebUI 实时扫码画面状态
+// Docker WebUI 实时浏览器画面状态（支持扫码登录与手动滑块过验证）
 const qrLoading = ref(false);
 const qrImageBase64 = ref("");
+const qrCaptchaRequired = ref(false);
+const qrPageTitle = ref("");
 const qrImgEl = ref<HTMLImageElement | null>(null);
+const dragState = ref<{
+  active: boolean;
+  startX: number;
+  startY: number;
+  curX: number;
+  curY: number;
+} | null>(null);
 let pollTimer: number | null = null;
 
 // 手动粘贴 Cookie 状态
@@ -49,23 +58,34 @@ async function openLogin() {
     return;
   }
 
-  // Docker WebUI：打开内置 Headless Chromium 并拉取扫码画面
+  // Docker WebUI：打开内置 Headless Chromium 并拉取实时画面（支持扫码或手动拖动滑块过验证）
   qrLoading.value = true;
   try {
     const res = await api.openLoginQr();
     qrImageBase64.value = res.imageBase64;
-    if (res.loggedIn) {
-      emit("toast", "检测到容器浏览器已有登录态并已保存");
+    qrCaptchaRequired.value = Boolean(res.captchaRequired);
+    qrPageTitle.value = res.pageTitle || "";
+    if (res.captchaRequired) {
+      emit("toast", "检测到抖音安全验证（验证码中间页），请在下方画面直接按住滑块拖动完成验证");
+    } else if (res.loggedIn) {
+      emit("toast", "容器浏览器已登录且页面正常（如需检查或处理验证可直接在画面操作）");
       emit("refresh");
-      return;
+    } else {
+      emit("toast", "已加载抖音页面，请用手机抖音扫码或点击右上角登录（画面每 3 秒自动刷新）");
     }
-    emit("toast", "已加载抖音登录画面，请用手机抖音扫码（画面每 3 秒自动刷新）");
     stopQrPolling();
     pollTimer = window.setInterval(async () => {
+      if (dragState.value?.active) return;
       try {
         const snap = await api.getLoginScreenshot();
+        const prevCaptcha = qrCaptchaRequired.value;
         qrImageBase64.value = snap.imageBase64;
-        if (snap.loggedIn) {
+        qrCaptchaRequired.value = Boolean(snap.captchaRequired);
+        qrPageTitle.value = snap.pageTitle || "";
+        if (prevCaptcha && !snap.captchaRequired) {
+          emit("toast", "安全验证已通过！现在可以回到概览页点击「立即全量/增量同步」");
+          emit("refresh");
+        } else if (!props.login.loggedIn && snap.loggedIn && !snap.captchaRequired) {
           stopQrPolling();
           qrImageBase64.value = "";
           emit("toast", "扫码登录成功！登录凭证已自动保存到 /config/config.json");
@@ -82,15 +102,36 @@ async function openLogin() {
   }
 }
 
+async function reloadBrowserPage() {
+  qrLoading.value = true;
+  try {
+    const snap = await api.reloadLoginPage();
+    qrImageBase64.value = snap.imageBase64;
+    qrCaptchaRequired.value = Boolean(snap.captchaRequired);
+    qrPageTitle.value = snap.pageTitle || "";
+    emit(
+      "toast",
+      snap.captchaRequired
+        ? "已重载页面（仍需完成安全验证，请拖动下方滑块）"
+        : "已重新加载抖音页面"
+    );
+    emit("refresh");
+  } catch (e) {
+    emit("toast", String(e));
+  } finally {
+    qrLoading.value = false;
+  }
+}
+
 async function refreshQrOnce() {
   qrLoading.value = true;
   try {
     const snap = await api.getLoginScreenshot();
     qrImageBase64.value = snap.imageBase64;
-    if (snap.loggedIn) {
-      stopQrPolling();
-      qrImageBase64.value = "";
-      emit("toast", "登录成功！已自动保存到 /config/config.json");
+    qrCaptchaRequired.value = Boolean(snap.captchaRequired);
+    qrPageTitle.value = snap.pageTitle || "";
+    if (snap.loggedIn && !snap.captchaRequired) {
+      emit("toast", "当前已登录且无安全验证拦截");
       emit("refresh");
     }
   } catch (e) {
@@ -100,16 +141,76 @@ async function refreshQrOnce() {
   }
 }
 
-async function handleScreenshotClick(ev: MouseEvent) {
+function getRelativePoint(ev: PointerEvent): { px: number; py: number; cdpX: number; cdpY: number } | null {
   const img = qrImgEl.value;
-  if (!img || !img.clientWidth || !img.clientHeight) return;
-  // 截图原始尺寸为 1280 x 820，按比例换算点击坐标
-  const x = (ev.offsetX / img.clientWidth) * 1280;
-  const y = (ev.offsetY / img.clientHeight) * 820;
+  if (!img) return null;
+  const rect = img.getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+  const px = Math.max(0, Math.min(rect.width, ev.clientX - rect.left));
+  const py = Math.max(0, Math.min(rect.height, ev.clientY - rect.top));
+  return {
+    px,
+    py,
+    cdpX: (px / rect.width) * 1280,
+    cdpY: (py / rect.height) * 820,
+  };
+}
+
+function handlePointerDown(ev: PointerEvent) {
+  if (ev.button !== 0 || qrLoading.value) return;
+  const pt = getRelativePoint(ev);
+  if (!pt) return;
+  (ev.currentTarget as HTMLElement)?.setPointerCapture?.(ev.pointerId);
+  dragState.value = {
+    active: true,
+    startX: pt.px,
+    startY: pt.py,
+    curX: pt.px,
+    curY: pt.py,
+  };
+}
+
+function handlePointerMove(ev: PointerEvent) {
+  if (!dragState.value?.active) return;
+  const pt = getRelativePoint(ev);
+  if (!pt) return;
+  dragState.value.curX = pt.px;
+  dragState.value.curY = pt.py;
+}
+
+async function handlePointerUp(ev: PointerEvent) {
+  const ds = dragState.value;
+  if (!ds?.active) return;
+  dragState.value = null;
+  const img = qrImgEl.value;
+  if (!img) return;
+  const rect = img.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+
+  const pt = getRelativePoint(ev);
+  const endPx = pt ? pt.px : ds.curX;
+  const endPy = pt ? pt.py : ds.curY;
+  const dist = Math.hypot(endPx - ds.startX, endPy - ds.startY);
+
+  const sx = (ds.startX / rect.width) * 1280;
+  const sy = (ds.startY / rect.height) * 820;
+  const ex = (endPx / rect.width) * 1280;
+  const ey = (endPy / rect.height) * 820;
+
+  qrLoading.value = true;
   try {
-    const snap = await api.clickLoginPage(x, y);
+    const prevCaptcha = qrCaptchaRequired.value;
+    const snap =
+      dist >= 6
+        ? await api.dragLoginPage(sx, sy, ex, ey)
+        : await api.clickLoginPage(ex, ey);
     qrImageBase64.value = snap.imageBase64;
-    if (snap.loggedIn) {
+    qrCaptchaRequired.value = Boolean(snap.captchaRequired);
+    qrPageTitle.value = snap.pageTitle || "";
+    if (prevCaptcha && !snap.captchaRequired) {
+      emit("toast", "安全验证已通过！现在可以回到概览页点击「立即全量/增量同步」");
+      emit("refresh");
+    } else if (!props.login.loggedIn && snap.loggedIn && !snap.captchaRequired) {
       stopQrPolling();
       qrImageBase64.value = "";
       emit("toast", "登录成功！");
@@ -117,6 +218,8 @@ async function handleScreenshotClick(ev: MouseEvent) {
     }
   } catch (e) {
     emit("toast", String(e));
+  } finally {
+    qrLoading.value = false;
   }
 }
 
@@ -231,7 +334,7 @@ async function clearLogin() {
       <div class="btn-group">
         <button class="btn btn-primary" :disabled="qrLoading" @click="openLogin">
           <template v-if="runtime.mode === 'docker'">
-            {{ qrLoading ? "正在加载页面..." : "加载抖音二维码扫码登录" }}
+            {{ qrLoading ? "正在加载页面..." : "打开内置浏览器画面（扫码 / 过验证）" }}
           </template>
           <template v-else>
             {{ login.loggedIn ? "打开内置抖音窗口（查看/过验证）" : "打开抖音扫码登录窗口" }}
@@ -256,28 +359,61 @@ async function clearLogin() {
         @change="handleConfigFileChange"
       />
 
-      <!-- Docker WebUI 内嵌扫码画面 -->
+      <!-- Docker WebUI 内嵌扫码/过验证实时画面（支持点击与按住拖动滑块） -->
       <div v-if="runtime.mode === 'docker' && qrImageBase64" style="margin-top: 16px;">
         <div
-          style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;"
+          v-if="qrCaptchaRequired"
+          style="margin-bottom: 10px; padding: 10px 12px; border-radius: 8px; background: #fff7ed; border: 1px solid #fdba74; color: #9a3412; font-size: 13px;"
+        >
+          <strong>检测到抖音安全验证（{{ qrPageTitle || "验证码中间页" }}）：</strong>
+          请直接在下方画面上<strong>按住滑块按钮向右拖动到缺口位置松手</strong>，通过后会自动恢复正常。
+        </div>
+        <div
+          style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; gap: 8px; flex-wrap: wrap;"
         >
           <span style="font-size: 13px; color: var(--text-muted);">
-            容器内抖音实时画面（如果未自动弹出登录框，可直接点击画面右上角「登录」按钮）：
+            容器内抖音实时画面（支持<strong>点击</strong>与<strong>鼠标按住拖动滑块</strong>）：
           </span>
           <div class="btn-group">
+            <button class="btn btn-sm" :disabled="qrLoading" @click="reloadBrowserPage">
+              重新加载抖音
+            </button>
             <button class="btn btn-sm" :disabled="qrLoading" @click="refreshQrOnce">
               刷新画面
             </button>
             <button class="btn btn-sm" @click="hideLogin">关闭画面</button>
           </div>
         </div>
-        <img
-          ref="qrImgEl"
-          :src="`data:image/png;base64,${qrImageBase64}`"
-          alt="抖音登录二维码画面"
-          style="width: 100%; max-width: 860px; border-radius: 8px; border: 1px solid var(--border); cursor: pointer;"
-          @click="handleScreenshotClick"
-        />
+        <div
+          style="position: relative; display: inline-block; width: 100%; max-width: 860px; user-select: none; touch-action: none;"
+          @pointerdown="handlePointerDown"
+          @pointermove="handlePointerMove"
+          @pointerup="handlePointerUp"
+        >
+          <img
+            ref="qrImgEl"
+            :src="`data:image/png;base64,${qrImageBase64}`"
+            alt="容器内抖音实时画面"
+            draggable="false"
+            style="display: block; width: 100%; border-radius: 8px; border: 1px solid var(--border); cursor: crosshair; user-select: none; -webkit-user-drag: none;"
+          />
+          <svg
+            v-if="dragState?.active"
+            style="position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none;"
+          >
+            <line
+              :x1="dragState.startX"
+              :y1="dragState.startY"
+              :x2="dragState.curX"
+              :y2="dragState.curY"
+              stroke="#2563eb"
+              stroke-width="3"
+              stroke-dasharray="6 4"
+            />
+            <circle :cx="dragState.startX" :cy="dragState.startY" r="6" fill="#2563eb" />
+            <circle :cx="dragState.curX" :cy="dragState.curY" r="6" fill="#16a34a" />
+          </svg>
+        </div>
       </div>
 
       <!-- 手动粘贴 Cookie 区域 -->

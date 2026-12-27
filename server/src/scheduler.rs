@@ -497,21 +497,44 @@ pub fn spawn_full_sync(state: Arc<ServerState>) {
 }
 
 async fn ensure_browser_ready_with_cookie(state: &Arc<ServerState>) -> Result<()> {
-    state
-        .cdp
-        .connect_if_needed("https://www.douyin.com/discover")
-        .await?;
-    // 若浏览器当前无登录 Cookie 但数据库/config.json 里有，自动注入恢复
+    state.cdp.connect_if_needed().await?;
+
+    // 检查当前页面与浏览器 Cookie：若还在空白页或未注入登录 Cookie，则先注入再打开抖音，杜绝未登录裸连触发验证码中间页
+    let page_state = state.cdp.inspect_page_state().await.unwrap_or_default();
     let browser_cookie = state.cdp.extract_cookie().await.unwrap_or_default();
+    let on_douyin = page_state.url.starts_with("https://www.douyin.com");
+
     if !has_login_cookie(&browser_cookie) {
         let db_cookie = state.db.get_cookie().unwrap_or_default();
         if has_login_cookie(&db_cookie) {
             state.db.add_log("info", "正在将配置中的登录凭证注入容器内置浏览器...");
             state.cdp.inject_cookie_string(&db_cookie).await?;
+        } else if !on_douyin {
+            state.cdp.navigate("https://www.douyin.com/").await?;
         }
     } else {
         let _ = state.db.save_cookie(&browser_cookie);
+        if !on_douyin {
+            state.cdp.navigate("https://www.douyin.com/user/self").await?;
+        }
     }
+
+    // 检查是否被抖音拦截在「验证码中间页」
+    let after_state = state.cdp.inspect_page_state().await.unwrap_or_default();
+    if after_state.is_captcha {
+        state.update_snapshot(|s| {
+            s.captcha_required = true;
+        });
+        return Err(anyhow::anyhow!(
+            "检测到抖音安全验证（{}），请前往「账号登录」页点击「打开内置浏览器画面」，手动拖动滑块完成验证后再点击「立即同步」",
+            if after_state.title.is_empty() {
+                "验证码中间页"
+            } else {
+                &after_state.title
+            }
+        ));
+    }
+
     Ok(())
 }
 
@@ -543,7 +566,7 @@ async fn run_single_creator_pipeline(state: &Arc<ServerState>, creator_id: i64) 
         if state.cancel_flag.load(Ordering::SeqCst) {
             break;
         }
-        scan_single_account(state, account, creator, idx + 1, group.len()).await;
+        scan_single_account(state, account, creator, idx + 1, group.len()).await?;
     }
 
     if !state.cancel_flag.load(Ordering::SeqCst) {
@@ -723,7 +746,7 @@ async fn run_full_sync_pipeline(state: &Arc<ServerState>) -> Result<()> {
                 visited_sec_uids.len(),
                 total_accounts,
             )
-            .await;
+            .await?;
         }
 
         if state.cancel_flag.load(Ordering::SeqCst) {
@@ -833,9 +856,9 @@ async fn scan_single_account(
     creator: &Creator,
     scanned_idx: usize,
     total_accounts: usize,
-) {
+) -> Result<()> {
     if state.cancel_flag.load(Ordering::SeqCst) {
-        return;
+        return Ok(());
     }
 
     let (init_completed, _, init_total) = state
@@ -892,7 +915,7 @@ async fn scan_single_account(
         state
             .db
             .add_log("error", &format!("请求博主 {} 作品列表失败: {}", account.nickname, e));
-        return;
+        return Ok(());
     }
 
     let _ = tokio::time::timeout(Duration::from_secs(900), async {
@@ -929,7 +952,25 @@ async fn scan_single_account(
 
     if !state.cancel_flag.load(Ordering::SeqCst) && !had_error && pages_fetched > 0 {
         let _ = state.db.mark_account_synced(&account.sec_uid, true);
+    } else if had_error && pages_fetched == 0 && !state.cancel_flag.load(Ordering::SeqCst) {
+        // 若扫描出错且一页未拉到，立即检测是否触发抖音安全验证（验证码中间页），防止后续刷屏 403
+        if let Ok(page_state) = state.cdp.inspect_page_state().await {
+            if page_state.is_captcha {
+                state.update_snapshot(|s| {
+                    s.captcha_required = true;
+                });
+                return Err(anyhow::anyhow!(
+                    "同步过程中触发抖音安全验证（{}），已暂停后续请求。请前往「账号登录」页打开内置浏览器画面手动拖动滑块验证后再继续同步",
+                    if page_state.title.is_empty() {
+                        "验证码中间页"
+                    } else {
+                        &page_state.title
+                    }
+                ));
+            }
+        }
     }
+    Ok(())
 }
 
 async fn download_creator_works(

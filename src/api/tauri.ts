@@ -83,6 +83,9 @@ export const api = {
   openLoginQr: async (): Promise<LoginScreenshot> =>
     httpJson<LoginScreenshot>("/api/login/open", { method: "POST" }),
 
+  reloadLoginPage: async (): Promise<LoginScreenshot> =>
+    httpJson<LoginScreenshot>("/api/login/reload", { method: "POST" }),
+
   getLoginScreenshot: async (): Promise<LoginScreenshot> =>
     httpJson<LoginScreenshot>("/api/login/screenshot"),
 
@@ -90,6 +93,17 @@ export const api = {
     httpJson<LoginScreenshot>("/api/login/click", {
       method: "POST",
       body: JSON.stringify({ x, y }),
+    }),
+
+  dragLoginPage: async (
+    startX: number,
+    startY: number,
+    endX: number,
+    endY: number
+  ): Promise<LoginScreenshot> =>
+    httpJson<LoginScreenshot>("/api/login/drag", {
+      method: "POST",
+      body: JSON.stringify({ startX, startY, endX, endY }),
     }),
 
   checkLoginStatus: async (): Promise<LoginProfile> =>

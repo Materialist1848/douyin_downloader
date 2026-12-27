@@ -105,4 +105,7 @@ export interface RuntimeInfo {
 export interface LoginScreenshot {
   imageBase64: string;
   loggedIn: boolean;
+  captchaRequired?: boolean;
+  pageTitle?: string;
+  pageUrl?: string;
 }
