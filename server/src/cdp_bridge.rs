@@ -391,17 +391,47 @@ impl CdpBridge {
         Ok(())
     }
 
-    /// 检查当前浏览器页面 URL、标题以及是否停留在抖音「验证码中间页」
+    /// 检查当前浏览器页面 URL、标题以及是否停留在抖音「验证码中间页」或弹出可见滑块验证
     pub async fn inspect_page_state(&self) -> Result<PageStateInfo> {
         let sess = self.ensure_connected().await?;
         let expr = r#"
         (function () {
           var title = String(document.title || '');
           var url = String(location.href || '');
-          var hasCaptchaDom = Boolean(
-            document.querySelector('iframe[src*="verifycenter"], iframe[src*="captcha"], #captcha_container, .captcha_verify_container, #secsdk-captcha-drag-wrapper')
-          );
-          var isCaptcha = hasCaptchaDom || title.indexOf('验证码') !== -1 || title.indexOf('安全验证') !== -1;
+          var isTitleCaptcha = title.indexOf('验证码') !== -1 || title.indexOf('安全验证') !== -1;
+
+          function isVisibleEl(el) {
+            if (!el) return false;
+            var style = window.getComputedStyle(el);
+            if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+              return false;
+            }
+            var rect = el.getBoundingClientRect();
+            return rect.width >= 100 && rect.height >= 100;
+          }
+
+          var hasVisibleCaptcha = false;
+          // 检查真实可见的验证码 iframe，严格排除抖音正常页面常驻的隐藏 rmc-nocaptcha iframe
+          var iframes = document.querySelectorAll('iframe');
+          for (var i = 0; i < iframes.length; i++) {
+            var src = String(iframes[i].getAttribute('src') || '');
+            if (src.indexOf('nocaptcha') !== -1) continue;
+            if ((src.indexOf('/verifycenter/captcha') !== -1 || src.indexOf('verify.zijieapi.com') !== -1) && isVisibleEl(iframes[i])) {
+              hasVisibleCaptcha = true;
+              break;
+            }
+          }
+          if (!hasVisibleCaptcha) {
+            var boxes = document.querySelectorAll('#captcha_container, .captcha_verify_container, #secsdk-captcha-drag-wrapper');
+            for (var j = 0; j < boxes.length; j++) {
+              if (isVisibleEl(boxes[j])) {
+                hasVisibleCaptcha = true;
+                break;
+              }
+            }
+          }
+
+          var isCaptcha = isTitleCaptcha || hasVisibleCaptcha;
           return JSON.stringify({ url: url, title: title, isCaptcha: isCaptcha });
         })()
         "#;
