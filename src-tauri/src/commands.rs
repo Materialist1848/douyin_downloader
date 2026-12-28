@@ -1,7 +1,9 @@
 use crate::douyin_bridge::{
     ensure_bridge_window, extract_bridge_cookie, has_login_cookie, inject_cookie_to_webview,
 };
-use crate::scheduler::{handle_bridge_posts_page, spawn_creator_sync, spawn_full_sync, AppState};
+use crate::scheduler::{
+    handle_bridge_posts_page, spawn_creator_sync, spawn_dedup_scan, spawn_full_sync, AppState,
+};
 use chrono::Local;
 use douyin_core::api_script::resolve_sec_uid_from_input;
 use douyin_core::config_sync;
@@ -595,35 +597,22 @@ pub async fn bridge_report_captcha(
     Ok(())
 }
 
-/// 手动扫描下载目录中的完全重复视频与整套重复图集（后台线程执行，不阻塞 UI）
+/// 手动启动后台重复检测任务（复用统一进度条与停止控制）
 #[tauri::command]
 pub async fn scan_duplicates(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
-) -> Result<DedupScanReport, String> {
-    let settings = state.db.get_settings().map_err(|e| e.to_string())?;
-    let dl_dir = PathBuf::from(settings.download_dir);
-    let state_clone = state.inner().clone();
-    let report = tokio::task::spawn_blocking(move || {
-        douyin_core::dedup::scan_duplicates(&dl_dir, &state_clone.db)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
+) -> Result<(), String> {
+    if !spawn_dedup_scan(app, state.inner().clone()) {
+        return Err("当前已有同步或检测任务正在运行，请等待完成后再试".to_string());
+    }
+    Ok(())
+}
 
-    state.db.add_log(
-        "info",
-        &format!(
-            "重复检测完成：扫描 {} 个目录 / {} 份作品，发现 {} 组重复（{} 个重复文件，可释放 {:.2} MB）",
-            report.scanned_folders,
-            report.scanned_units,
-            report.duplicate_groups.len(),
-            report.total_duplicate_files,
-            report.total_reclaimable_bytes as f64 / (1024.0 * 1024.0)
-        ),
-    );
-    let _ = app.emit("creators-updated", ());
-    Ok(report)
+/// 获取最近一次重复检测结果报告
+#[tauri::command]
+pub fn get_dedup_report(state: State<'_, Arc<AppState>>) -> Option<DedupScanReport> {
+    state.last_dedup_report.lock().ok().and_then(|g| g.clone())
 }
 
 /// 确认执行重复文件清理（只保留每组一份/一套）
@@ -643,6 +632,9 @@ pub async fn clean_duplicates(
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
 
+    if let Ok(mut guard) = state.last_dedup_report.lock() {
+        *guard = None;
+    }
     state.db.add_log(
         "info",
         &format!(

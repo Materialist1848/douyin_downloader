@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { api, formatBytes, formatSpeed } from "../api/tauri";
 import type {
   CreatorWithAccounts,
@@ -16,19 +16,49 @@ const props = defineProps<{
   login: LoginProfile;
   creators: CreatorWithAccounts[];
   logs: LogEntry[];
+  lastDedupReport: DedupScanReport | null;
+  dedupAutoOpenSeq: number;
 }>();
 
 const emit = defineEmits<{
   (e: "toast", msg: string): void;
   (e: "refresh"): void;
   (e: "goto-login"): void;
+  (e: "clear-dedup-report"): void;
 }>();
 
 const isRunning = computed(() =>
-  ["syncing_followings", "scanning_posts", "downloading", "waiting_captcha"].includes(
-    props.status.phase
-  )
+  [
+    "syncing_followings",
+    "scanning_posts",
+    "downloading",
+    "waiting_captcha",
+    "dedup_scanning",
+  ].includes(props.status.phase)
 );
+
+const isDedupRunning = computed(() => props.status.phase === "dedup_scanning");
+
+const phaseLabel = computed(() => {
+  switch (props.status.phase) {
+    case "idle":
+      return "空闲";
+    case "syncing_followings":
+      return "同步关注中";
+    case "scanning_posts":
+      return "扫描作品中";
+    case "downloading":
+      return "下载中";
+    case "dedup_scanning":
+      return "重复检测中";
+    case "waiting_captcha":
+      return "等待安全验证";
+    case "error":
+      return "已中断";
+    default:
+      return props.status.phase;
+  }
+});
 
 const totalDownloadedAll = computed(() =>
   props.creators.reduce((sum, c) => sum + c.totalDownloaded, 0)
@@ -42,12 +72,29 @@ const totalFailedAll = computed(() =>
   props.creators.reduce((sum, c) => sum + c.failedCount, 0)
 );
 
-// 手动重复检测弹窗状态
-const dedupScanning = ref(false);
+// 手动重复检测弹窗状态（扫描过程复用统一进度条，扫描完成后自动弹出）
+const dedupStarting = ref(false);
 const dedupCleaning = ref(false);
 const showDedupModal = ref(false);
-const dedupReport = ref<DedupScanReport | null>(null);
 const selectedGroupIds = ref<string[]>([]);
+
+const dedupReport = computed(() => props.lastDedupReport);
+
+watch(
+  () => props.dedupAutoOpenSeq,
+  (seq) => {
+    if (seq > 0 && props.lastDedupReport && props.lastDedupReport.duplicateGroups.length > 0) {
+      selectedGroupIds.value = props.lastDedupReport.duplicateGroups.map((g) => g.groupId);
+      showDedupModal.value = true;
+    }
+  }
+);
+
+function openExistingDedupReport() {
+  if (!props.lastDedupReport || props.lastDedupReport.duplicateGroups.length === 0) return;
+  selectedGroupIds.value = props.lastDedupReport.duplicateGroups.map((g) => g.groupId);
+  showDedupModal.value = true;
+}
 
 const selectedSummary = computed(() => {
   const report = dedupReport.value;
@@ -70,26 +117,15 @@ const selectedSummary = computed(() => {
 });
 
 async function handleScanDuplicates() {
-  if (dedupScanning.value) return;
-  dedupScanning.value = true;
+  if (dedupStarting.value || isRunning.value) return;
+  dedupStarting.value = true;
   try {
-    const report = await api.scanDuplicates();
-    dedupReport.value = report;
-    if (report.duplicateGroups.length === 0) {
-      emit(
-        "toast",
-        `重复检测完成：已扫 ${report.scannedFolders} 个目录 / ${report.scannedUnits} 份作品，未发现完全重复的视频或图集`
-      );
-      showDedupModal.value = false;
-    } else {
-      selectedGroupIds.value = report.duplicateGroups.map((g) => g.groupId);
-      showDedupModal.value = true;
-    }
-    emit("refresh");
+    await api.scanDuplicates();
+    emit("toast", "已开始后台重复检测，可在下方进度条实时查看扫描进度");
   } catch (e) {
-    emit("toast", `重复检测失败：${String(e)}`);
+    emit("toast", `启动重复检测失败：${String(e)}`);
   } finally {
-    dedupScanning.value = false;
+    dedupStarting.value = false;
   }
 }
 
@@ -119,8 +155,8 @@ async function handleConfirmDedupClean() {
   try {
     const res = await api.cleanDuplicates(paths);
     showDedupModal.value = false;
-    dedupReport.value = null;
     selectedGroupIds.value = [];
+    emit("clear-dedup-report");
     const errTip = res.errors.length > 0 ? `（另有 ${res.errors.length} 个文件未能删除）` : "";
     emit(
       "toast",
@@ -205,10 +241,17 @@ async function handleOpenFolder() {
         </button>
         <button
           class="btn"
-          :disabled="dedupScanning"
+          :disabled="dedupStarting || isRunning"
           @click="handleScanDuplicates"
         >
-          {{ dedupScanning ? "正在检测重复..." : "重复检测" }}
+          {{ isDedupRunning ? "重复检测中..." : "重复检测" }}
+        </button>
+        <button
+          v-if="dedupReport && dedupReport.duplicateGroups.length > 0 && !isRunning"
+          class="btn btn-warning"
+          @click="openExistingDedupReport"
+        >
+          查看重复结果 ({{ dedupReport.duplicateGroups.length }} 组)
         </button>
         <button
           v-if="totalFailedAll > 0 && !isRunning"
@@ -259,35 +302,52 @@ async function handleOpenFolder() {
 
     <div class="card">
       <div style="display: flex; justify-content: space-between; align-items: center;">
-        <h3 class="card-title" style="margin: 0;">当前任务状态（严格按博主顺序下载）</h3>
+        <h3 class="card-title" style="margin: 0;">当前任务状态（同步 / 下载 / 重复检测统一进度）</h3>
         <span
           class="badge"
           :class="{
             'badge-green': status.phase === 'idle',
-            'badge-blue': ['syncing_followings', 'scanning_posts', 'downloading'].includes(status.phase),
+            'badge-blue': ['syncing_followings', 'scanning_posts', 'downloading', 'dedup_scanning'].includes(status.phase),
             'badge-amber': status.phase === 'waiting_captcha',
             'badge-red': status.phase === 'error',
           }"
         >
-          {{ status.phase }}
+          {{ phaseLabel }}
         </span>
       </div>
 
       <p style="margin: 10px 0 6px; color: var(--text);">{{ status.message }}</p>
 
       <div v-if="status.currentCreatorName" style="font-size: 13px; color: var(--text-muted);">
-        当前博主：<strong>{{ status.currentCreatorName }}</strong>
-        <span v-if="status.totalAccounts > 0">
-          （博主进度 {{ status.scannedAccounts }} / {{ status.totalAccounts }}）
-        </span>
-        <span style="margin-left: 8px; color: var(--text);">
-          · 该博主作品：<strong>已下载 {{ status.currentCreatorCompletedWorks }} / 共 {{ status.currentCreatorTotalWorks }} 个</strong>
-        </span>
+        <template v-if="isDedupRunning">
+          当前目录：<strong>{{ status.currentCreatorName }}</strong>
+          <span v-if="status.totalAccounts > 0">
+            （目录进度 {{ status.scannedAccounts }} / {{ status.totalAccounts }}）
+          </span>
+          <span style="margin-left: 8px; color: var(--text);">
+            · 本目录作品：<strong>{{ status.currentCreatorTotalWorks }} 份</strong> · 进度
+            <strong>{{ status.currentFileProgress.toFixed(1) }}%</strong>
+          </span>
+        </template>
+        <template v-else>
+          当前博主：<strong>{{ status.currentCreatorName }}</strong>
+          <span v-if="status.totalAccounts > 0">
+            （博主进度 {{ status.scannedAccounts }} / {{ status.totalAccounts }}）
+          </span>
+          <span style="margin-left: 8px; color: var(--text);">
+            · 该博主作品：<strong>已下载 {{ status.currentCreatorCompletedWorks }} / 共 {{ status.currentCreatorTotalWorks }} 个</strong>
+          </span>
+        </template>
       </div>
 
       <div v-if="status.currentWorkTitle" style="font-size: 13px; color: var(--text-muted); margin-top: 4px;">
-        正在下载：{{ status.currentWorkTitle }} · {{ status.currentFileProgress.toFixed(1) }}% ·
-        {{ formatSpeed(status.currentSpeedBps) }}
+        <template v-if="isDedupRunning">
+          检测进度：{{ status.currentWorkTitle }} · {{ status.currentFileProgress.toFixed(1) }}%
+        </template>
+        <template v-else>
+          正在下载：{{ status.currentWorkTitle }} · {{ status.currentFileProgress.toFixed(1) }}% ·
+          {{ formatSpeed(status.currentSpeedBps) }}
+        </template>
       </div>
 
       <div class="progress-bar">

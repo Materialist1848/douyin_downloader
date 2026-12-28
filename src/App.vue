@@ -5,6 +5,7 @@ import { api, isDesktopRuntime } from "./api/tauri";
 import type {
   AppSettings,
   CreatorWithAccounts,
+  DedupScanReport,
   LogEntry,
   LoginProfile,
   RuntimeInfo,
@@ -74,6 +75,8 @@ const status = ref<SyncSnapshot>({
 
 const creators = ref<CreatorWithAccounts[]>([]);
 const logs = ref<LogEntry[]>([]);
+const lastDedupReport = ref<DedupScanReport | null>(null);
+const dedupAutoOpenSeq = ref(0);
 
 const unlisteners: UnlistenFn[] = [];
 
@@ -87,13 +90,14 @@ function showToast(msg: string) {
 
 async function refreshAll() {
   try {
-    const [rt, p, s, st, c, l] = await Promise.all([
+    const [rt, p, s, st, c, l, dr] = await Promise.all([
       api.getRuntimeInfo(),
       api.getLoginProfile(),
       api.getSettings(),
       api.getSyncStatus(),
       api.listCreators(),
       api.getLogs(120),
+      api.getDedupReport(),
     ]);
     runtime.value = rt;
     login.value = p;
@@ -101,6 +105,7 @@ async function refreshAll() {
     status.value = st;
     creators.value = c;
     logs.value = l;
+    lastDedupReport.value = dr;
   } catch (e) {
     showToast(`加载数据失败: ${String(e)}`);
   }
@@ -123,6 +128,19 @@ onMounted(async () => {
     await api.onCreatorsUpdated(async () => {
       creators.value = await api.listCreators();
       logs.value = await api.getLogs(120);
+    })
+  );
+  unlisteners.push(
+    await api.onDedupFinished((report) => {
+      lastDedupReport.value = report;
+      if (report.duplicateGroups.length === 0) {
+        showToast(
+          `重复检测完成：已扫 ${report.scannedFolders} 个目录 / ${report.scannedUnits} 份作品，未发现完全重复的视频或图集`
+        );
+      } else {
+        activeTab.value = "overview";
+        dedupAutoOpenSeq.value += 1;
+      }
     })
   );
 });
@@ -212,9 +230,12 @@ onUnmounted(() => {
         :login="login"
         :creators="creators"
         :logs="logs"
+        :last-dedup-report="lastDedupReport"
+        :dedup-auto-open-seq="dedupAutoOpenSeq"
         @toast="showToast"
         @refresh="refreshAll"
         @goto-login="activeTab = 'login'"
+        @clear-dedup-report="lastDedupReport = null"
       />
       <CreatorsPanel
         v-else-if="activeTab === 'creators'"

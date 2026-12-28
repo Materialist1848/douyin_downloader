@@ -41,6 +41,7 @@ const sseListeners: Record<string, Set<EventCallback>> = {
   "sync-status": new Set(),
   "login-updated": new Set(),
   "creators-updated": new Set(),
+  "dedup-finished": new Set(),
 };
 
 function ensureSse() {
@@ -262,10 +263,15 @@ export const api = {
       ? invoke<number>("retry_failed_works")
       : httpJson<number>("/api/sync/retry-failed", { method: "POST" }),
 
-  scanDuplicates: async (): Promise<DedupScanReport> =>
+  scanDuplicates: async (): Promise<void> =>
     isDesktopRuntime()
-      ? invoke<DedupScanReport>("scan_duplicates")
-      : httpJson<DedupScanReport>("/api/dedup/scan", { method: "POST" }),
+      ? invoke<void>("scan_duplicates")
+      : httpJson<void>("/api/dedup/scan", { method: "POST" }),
+
+  getDedupReport: async (): Promise<DedupScanReport | null> =>
+    isDesktopRuntime()
+      ? invoke<DedupScanReport | null>("get_dedup_report")
+      : httpJson<DedupScanReport | null>("/api/dedup/report"),
 
   cleanDuplicates: async (relPaths: string[]): Promise<DedupCleanResult> =>
     isDesktopRuntime()
@@ -299,6 +305,11 @@ export const api = {
     isDesktopRuntime()
       ? listen<void>("creators-updated", () => cb())
       : subscribeSse<void>("creators-updated", cb),
+
+  onDedupFinished: async (cb: (report: DedupScanReport) => void): Promise<UnlistenFn> =>
+    isDesktopRuntime()
+      ? listen<DedupScanReport>("dedup-finished", (e) => cb(e.payload))
+      : subscribeSse<DedupScanReport>("dedup-finished", cb),
 };
 
 export function formatSpeed(bps: number): string {

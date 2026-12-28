@@ -1,4 +1,6 @@
-use crate::scheduler::{spawn_creator_sync, spawn_full_sync, ServerEvent, ServerState};
+use crate::scheduler::{
+    spawn_creator_sync, spawn_dedup_scan, spawn_full_sync, ServerEvent, ServerState,
+};
 use axum::{
     extract::{
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
@@ -66,6 +68,7 @@ pub fn build_router(state: Arc<ServerState>, static_dir: PathBuf) -> Router {
         .route("/sync/stop", post(stop_sync))
         .route("/sync/retry-failed", post(retry_failed_works))
         .route("/dedup/scan", post(scan_duplicates_api))
+        .route("/dedup/report", get(get_dedup_report_api))
         .route("/dedup/clean", post(clean_duplicates_api))
         .route("/logs", get(get_logs))
         .with_state(state);
@@ -102,6 +105,10 @@ async fn sse_events(
                     ("login-updated", serde_json::to_string(p).unwrap_or_default())
                 }
                 ServerEvent::CreatorsUpdated => ("creators-updated", "{}".to_string()),
+                ServerEvent::DedupFinished(r) => (
+                    "dedup-finished",
+                    serde_json::to_string(r).unwrap_or_default(),
+                ),
             };
             Some(Ok(Event::default().event(ev_name).data(payload_json)))
         }
@@ -725,28 +732,18 @@ async fn retry_failed_works(State(state): State<Arc<ServerState>>) -> ApiResult<
     Ok(Json(count))
 }
 
-async fn scan_duplicates_api(
+async fn scan_duplicates_api(State(state): State<Arc<ServerState>>) -> ApiResult<()> {
+    if !spawn_dedup_scan(state) {
+        return Err(err_400("当前已有同步或检测任务正在运行，请等待完成后再试"));
+    }
+    Ok(Json(()))
+}
+
+async fn get_dedup_report_api(
     State(state): State<Arc<ServerState>>,
-) -> ApiResult<douyin_core::models::DedupScanReport> {
-    let dl_dir = state.download_dir.clone();
-    let db = state.db.clone();
-    let report = tokio::task::spawn_blocking(move || douyin_core::dedup::scan_duplicates(&dl_dir, &db))
-        .await
-        .map_err(err_500)?
-        .map_err(err_500)?;
-    state.db.add_log(
-        "info",
-        &format!(
-            "重复检测完成：扫描 {} 个目录 / {} 份作品，发现 {} 组重复（{} 个重复文件，可释放 {:.2} MB）",
-            report.scanned_folders,
-            report.scanned_units,
-            report.duplicate_groups.len(),
-            report.total_duplicate_files,
-            report.total_reclaimable_bytes as f64 / (1024.0 * 1024.0)
-        ),
-    );
-    state.emit_event(ServerEvent::CreatorsUpdated);
-    Ok(Json(report))
+) -> Json<Option<douyin_core::models::DedupScanReport>> {
+    let report = state.last_dedup_report.lock().ok().and_then(|g| g.clone());
+    Json(report)
 }
 
 #[derive(Deserialize)]
@@ -768,6 +765,9 @@ async fn clean_duplicates_api(
     .await
     .map_err(err_500)?
     .map_err(err_500)?;
+    if let Ok(mut guard) = state.last_dedup_report.lock() {
+        *guard = None;
+    }
     state.db.add_log(
         "info",
         &format!(

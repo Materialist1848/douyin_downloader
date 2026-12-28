@@ -5,7 +5,8 @@ use douyin_core::config_sync;
 use douyin_core::db::Database;
 use douyin_core::downloader::MediaDownloader;
 use douyin_core::models::{
-    Account, BridgeFollowingItem, BridgePostItem, Creator, SyncSnapshot, WorkStatus,
+    Account, BridgeFollowingItem, BridgePostItem, Creator, DedupScanReport, SyncSnapshot,
+    WorkStatus,
 };
 use douyin_core::schedule_calc::compute_next_scheduled_time;
 use futures_util::future::join_all;
@@ -58,6 +59,7 @@ pub struct AppState {
     pub cancel_flag: Arc<AtomicBool>,
     pub waiting_captcha: Arc<AtomicBool>,
     pub next_run_time: Arc<Mutex<Option<chrono::DateTime<Local>>>>,
+    pub last_dedup_report: Arc<Mutex<Option<DedupScanReport>>>,
 }
 
 impl AppState {
@@ -74,6 +76,7 @@ impl AppState {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             waiting_captcha: Arc::new(AtomicBool::new(false)),
             next_run_time: Arc::new(Mutex::new(None)),
+            last_dedup_report: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -340,6 +343,133 @@ async fn run_single_creator_pipeline(
     }
 
     Ok(())
+}
+
+/// 触发后台重复检测任务（桌面端复用统一进度条、当前目录进度与停止控制）
+pub fn spawn_dedup_scan(app: AppHandle, state: Arc<AppState>) -> bool {
+    if state
+        .is_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return false;
+    }
+    state.cancel_flag.store(false, Ordering::SeqCst);
+    if let Ok(mut guard) = state.last_dedup_report.lock() {
+        *guard = None;
+    }
+
+    state.update_snapshot(&app, |s| {
+        s.phase = "dedup_scanning".to_string();
+        s.message = "正在准备检测下载目录中的重复视频与图集...".to_string();
+        s.current_creator_name = None;
+        s.current_creator_completed_works = 0;
+        s.current_creator_total_works = 0;
+        s.current_work_title = None;
+        s.current_file_progress = 0.0;
+        s.current_speed_bps = 0;
+        s.scanned_accounts = 0;
+        s.total_accounts = 0;
+        s.captcha_required = false;
+    });
+
+    tauri::async_runtime::spawn(async move {
+        let dl_dir = state
+            .db
+            .get_settings()
+            .map(|s| PathBuf::from(s.download_dir))
+            .unwrap_or_else(|_| douyin_core::naming::default_download_dir());
+        let db = state.db.clone();
+        let cancel_flag = state.cancel_flag.clone();
+        let app_for_cb = app.clone();
+        let state_for_cb = state.clone();
+
+        let join_res = tokio::task::spawn_blocking(move || {
+            douyin_core::dedup::scan_duplicates_with_progress(&dl_dir, &db, &cancel_flag, |p| {
+                state_for_cb.update_snapshot(&app_for_cb, |s| {
+                    s.phase = "dedup_scanning".to_string();
+                    s.current_creator_name = Some(p.folder_name.clone());
+                    s.scanned_accounts = p.folder_index;
+                    s.total_accounts = p.total_folders;
+                    s.current_creator_total_works = p.folder_units;
+                    s.current_creator_completed_works = p.found_groups_so_far;
+                    s.current_work_title = Some(format!(
+                        "累计已检测 {} 份作品 · 发现 {} 组重复",
+                        p.scanned_units_total, p.found_groups_so_far
+                    ));
+                    s.current_file_progress = p.percent;
+                    s.message = format!(
+                        "[{}/{}] 正在检测「{}」中的重复视频与图集...",
+                        p.folder_index, p.total_folders, p.folder_name
+                    );
+                });
+            })
+        })
+        .await;
+
+        match join_res {
+            Ok(Ok(report)) => {
+                if state.cancel_flag.load(Ordering::SeqCst) {
+                    let msg = "重复检测已手动停止".to_string();
+                    state.db.add_log("info", &msg);
+                    state.update_snapshot(&app, |s| {
+                        s.phase = "idle".to_string();
+                        s.message = msg;
+                        s.current_creator_name = None;
+                        s.current_work_title = None;
+                        s.current_file_progress = 0.0;
+                    });
+                } else {
+                    if let Ok(mut guard) = state.last_dedup_report.lock() {
+                        *guard = Some(report.clone());
+                    }
+                    let summary = format!(
+                        "重复检测完成：已扫 {} 个目录 / {} 份作品，发现 {} 组重复（{} 个重复文件，可释放 {:.2} MB）",
+                        report.scanned_folders,
+                        report.scanned_units,
+                        report.duplicate_groups.len(),
+                        report.total_duplicate_files,
+                        report.total_reclaimable_bytes as f64 / (1024.0 * 1024.0)
+                    );
+                    state.db.add_log("info", &summary);
+                    state.update_snapshot(&app, |s| {
+                        s.phase = "idle".to_string();
+                        s.message = summary;
+                        s.current_creator_name = None;
+                        s.current_creator_completed_works = 0;
+                        s.current_creator_total_works = 0;
+                        s.current_work_title = None;
+                        s.current_file_progress = 100.0;
+                        s.current_speed_bps = 0;
+                    });
+                    let _ = app.emit("dedup-finished", report);
+                }
+            }
+            Ok(Err(e)) => {
+                let err_msg = format!("重复检测失败: {}", e);
+                state.db.add_log("error", &err_msg);
+                state.update_snapshot(&app, |s| {
+                    s.phase = "error".to_string();
+                    s.message = err_msg;
+                    s.current_file_progress = 0.0;
+                });
+            }
+            Err(e) => {
+                let err_msg = format!("重复检测线程异常: {}", e);
+                state.db.add_log("error", &err_msg);
+                state.update_snapshot(&app, |s| {
+                    s.phase = "error".to_string();
+                    s.message = err_msg;
+                    s.current_file_progress = 0.0;
+                });
+            }
+        }
+
+        state.is_running.store(false, Ordering::SeqCst);
+        let _ = app.emit("creators-updated", ());
+    });
+
+    true
 }
 
 /// 扫描单个抖音号的作品分页并入库

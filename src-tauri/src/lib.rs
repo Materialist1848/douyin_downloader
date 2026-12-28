@@ -126,6 +126,7 @@ pub fn run() {
             commands::resume_after_captcha,
             commands::retry_failed_works,
             commands::scan_duplicates,
+            commands::get_dedup_report,
             commands::clean_duplicates,
             commands::get_sync_status,
             commands::get_logs,

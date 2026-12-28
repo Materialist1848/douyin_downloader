@@ -6,6 +6,19 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// 重复检测实时进度（用于驱动主界面统一进度条）
+#[derive(Debug, Clone)]
+pub struct DedupProgress {
+    pub folder_index: usize,
+    pub total_folders: usize,
+    pub folder_name: String,
+    pub folder_units: usize,
+    pub scanned_units_total: usize,
+    pub found_groups_so_far: usize,
+    pub percent: f64,
+}
 
 /// 内部作品单元表示（1 个视频或 1 套图集）
 #[derive(Debug, Clone)]
@@ -508,6 +521,7 @@ fn unit_to_item(unit: &MediaUnit) -> DedupItem {
 fn detect_duplicates_in_folder(
     units: Vec<MediaUnit>,
     next_group_seq: &mut usize,
+    cancel_flag: &AtomicBool,
 ) -> Vec<DedupGroup> {
     let mut groups = Vec::new();
 
@@ -516,6 +530,9 @@ fn detect_duplicates_in_folder(
     let mut image_count_buckets: HashMap<usize, Vec<MediaUnit>> = HashMap::new();
 
     for unit in units {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return groups;
+        }
         if unit.media_type == "video" {
             let fe = &unit.files[0];
             let ext = fe
@@ -539,11 +556,17 @@ fn detect_duplicates_in_folder(
     }
 
     for (_, bucket) in video_len_buckets {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return groups;
+        }
         if bucket.len() < 2 {
             continue;
         }
         let mut by_hash: HashMap<String, Vec<MediaUnit>> = HashMap::new();
         for u in bucket {
+            if cancel_flag.load(Ordering::SeqCst) {
+                return groups;
+            }
             if let Ok(h) = hash_video_canonical(&u.files[0].abs_path) {
                 by_hash.entry(h).or_default().push(u);
             }
@@ -558,14 +581,23 @@ fn detect_duplicates_in_folder(
 
     // 2. 图集（单图 & 多图整套）去重：仅对张数完全相同的桶 (>=2) 计算每张图规范哈希并组成整套指纹
     for (img_cnt, bucket) in image_count_buckets {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return groups;
+        }
         if bucket.len() < 2 || img_cnt == 0 {
             continue;
         }
         let mut by_set_hash: HashMap<String, Vec<MediaUnit>> = HashMap::new();
         for u in bucket {
+            if cancel_flag.load(Ordering::SeqCst) {
+                return groups;
+            }
             let mut per_img_hashes = Vec::with_capacity(u.files.len());
             let mut ok = true;
             for f in &u.files {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return groups;
+                }
                 match hash_image_canonical(&f.abs_path) {
                     Ok(h) => per_img_hashes.push(h),
                     Err(_) => {
@@ -626,6 +658,20 @@ fn build_dedup_group(dup_list: &mut Vec<MediaUnit>, next_group_seq: &mut usize) 
 
 /// 扫描整个下载目录，返回所有完全重复的视频与整套图集报告（纯只读，不删除任何文件）
 pub fn scan_duplicates(download_root: &Path, db: &Database) -> Result<DedupScanReport> {
+    let never_cancel = AtomicBool::new(false);
+    scan_duplicates_with_progress(download_root, db, &never_cancel, |_| {})
+}
+
+/// 带实时目录级进度回调与取消支持的重复检测扫描（供桌面端与 Docker 端驱动统一进度条）
+pub fn scan_duplicates_with_progress<F>(
+    download_root: &Path,
+    db: &Database,
+    cancel_flag: &AtomicBool,
+    mut on_progress: F,
+) -> Result<DedupScanReport>
+where
+    F: FnMut(DedupProgress),
+{
     if !download_root.exists() {
         return Ok(DedupScanReport::default());
     }
@@ -673,10 +719,14 @@ pub fn scan_duplicates(download_root: &Path, db: &Database) -> Result<DedupScanR
     subdirs.sort_by(|a, b| a.1.cmp(&b.1));
     folders_to_scan.extend(subdirs);
 
+    let total_folders = folders_to_scan.len().max(1);
     let mut report = DedupScanReport::default();
     let mut seq = 0usize;
 
-    for (dir_path, folder_name) in folders_to_scan {
+    for (idx, (dir_path, folder_name)) in folders_to_scan.into_iter().enumerate() {
+        if cancel_flag.load(Ordering::SeqCst) {
+            break;
+        }
         let lookup_key = if dir_path == download_root {
             String::new()
         } else {
@@ -688,14 +738,39 @@ pub fn scan_duplicates(download_root: &Path, db: &Database) -> Result<DedupScanR
             .unwrap_or(&[]);
 
         let units = collect_folder_units(download_root, &dir_path, &folder_name, db_groups);
+        let folder_units = units.len();
+
+        // 进入目录时即上报进度，让进度条与当前检测博主名实时刷新
+        let start_pct = ((idx as f64) / (total_folders as f64) * 100.0).min(99.0);
+        on_progress(DedupProgress {
+            folder_index: idx + 1,
+            total_folders,
+            folder_name: folder_name.clone(),
+            folder_units,
+            scanned_units_total: report.scanned_units,
+            found_groups_so_far: report.duplicate_groups.len(),
+            percent: start_pct,
+        });
+
         if units.is_empty() {
             continue;
         }
         report.scanned_folders += 1;
-        report.scanned_units += units.len();
+        report.scanned_units += folder_units;
 
-        let found = detect_duplicates_in_folder(units, &mut seq);
+        let found = detect_duplicates_in_folder(units, &mut seq, cancel_flag);
         report.duplicate_groups.extend(found);
+
+        let done_pct = (((idx + 1) as f64) / (total_folders as f64) * 100.0).min(100.0);
+        on_progress(DedupProgress {
+            folder_index: idx + 1,
+            total_folders,
+            folder_name,
+            folder_units,
+            scanned_units_total: report.scanned_units,
+            found_groups_so_far: report.duplicate_groups.len(),
+            percent: done_pct,
+        });
     }
 
     report.duplicate_groups.sort_by(|a, b| {
