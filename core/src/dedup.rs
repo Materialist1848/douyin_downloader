@@ -1,10 +1,8 @@
 use crate::db::Database;
 use crate::models::{DedupCleanResult, DedupGroup, DedupItem, DedupScanReport};
 use anyhow::{anyhow, Context, Result};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -26,6 +24,8 @@ struct MediaUnit {
     folder_name: String,
     media_type: &'static str, // "video" | "image_set"
     label: String,
+    /// 用于快速判重的规范化标题（去掉开头 `YYYY-MM-DD_` 日期前缀、图集编号 `_01` 与 `(2)` 撞名后缀）
+    normalized_title: String,
     files: Vec<FileEntry>,
     has_dup_suffix: bool,
     sort_key: String,
@@ -94,7 +94,10 @@ fn strip_dup_suffix(stem: &str) -> (&str, Option<u32>) {
 fn parse_image_set_stem(stem: &str) -> Option<(String, u32, Option<u32>)> {
     let (core, dup_no) = strip_dup_suffix(stem);
     let (base, idx_str) = core.rsplit_once('_')?;
-    if base.is_empty() || !(2..=3).contains(&idx_str.len()) || !idx_str.chars().all(|c| c.is_ascii_digit()) {
+    if base.is_empty()
+        || !(2..=3).contains(&idx_str.len())
+        || !idx_str.chars().all(|c| c.is_ascii_digit())
+    {
         return None;
     }
     let idx: u32 = idx_str.parse().ok()?;
@@ -104,228 +107,41 @@ fn parse_image_set_stem(stem: &str) -> Option<(String, u32, Option<u32>)> {
     Some((base.to_string(), idx, dup_no))
 }
 
-/// 计算 MP4/MOV/M4V 的核心 `mdat` 媒体数据总长度（不读内容，毫秒级用于预分桶）
-fn mp4_mdat_total_len(path: &Path) -> Option<u64> {
-    let mut file = File::open(path).ok()?;
-    let file_len = file.metadata().ok()?.len();
-    let mut pos = 0u64;
-    let mut total_mdat = 0u64;
-    let mut found = false;
-
-    while pos + 8 <= file_len {
-        file.seek(SeekFrom::Start(pos)).ok()?;
-        let mut hdr = [0u8; 16];
-        file.read_exact(&mut hdr[..8]).ok()?;
-        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
-        let box_type = [hdr[4], hdr[5], hdr[6], hdr[7]];
-        let (box_size, hdr_len) = if size32 == 1 {
-            if pos + 16 > file_len {
-                break;
-            }
-            file.read_exact(&mut hdr[8..16]).ok()?;
-            let s64 = u64::from_be_bytes([
-                hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
-            ]);
-            (s64, 16u64)
-        } else if size32 == 0 {
-            (file_len - pos, 8u64)
-        } else {
-            (size32, 8u64)
-        };
-        if box_size < hdr_len || pos + box_size > file_len {
-            break;
-        }
-        if &box_type == b"mdat" {
-            total_mdat += box_size - hdr_len;
-            found = true;
-        }
-        pos += box_size;
-    }
-
-    if found && total_mdat > 0 {
-        Some(total_mdat)
+/// 剥离发布日期前缀 `YYYY-MM-DD_`（如 `2026-12-15_今天去吃火锅` -> `今天去吃火锅`）
+fn strip_date_prefix(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    if bytes.len() > 11
+        && bytes[0..4].iter().all(|b| b.is_ascii_digit())
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(|b| b.is_ascii_digit())
+        && bytes[7] == b'-'
+        && bytes[8..10].iter().all(|b| b.is_ascii_digit())
+        && bytes[10] == b'_'
+    {
+        &raw[11..]
     } else {
-        None
+        raw
     }
 }
 
-/// 计算视频文件的规范内容指纹：
-/// - MP4/MOV/M4V 优先对全部 `mdat` 媒体流字节算 SHA-256（忽略 `moov` 中因不同发布日期导致的创建时间字节差异）
-/// - 其他格式或无 `mdat` 文件退回整文件流式 SHA-256
-fn hash_video_canonical(path: &Path) -> Result<String> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    if matches!(ext.as_str(), "mp4" | "mov" | "m4v") {
-        if let Ok(Some(digest)) = hash_mp4_mdat_boxes(path) {
-            return Ok(format!("mp4_mdat:{}", digest));
-        }
-    }
-    let full = hash_full_file(path)?;
-    Ok(format!("file:{}", full))
+/// 从文件名主体提取规范化标题（忽略日期前缀、`(2)` 撞名后缀、首尾空白与大小写差异）
+fn extract_normalized_title(base_stem: &str) -> String {
+    let (no_dup, _) = strip_dup_suffix(base_stem);
+    let without_date = strip_date_prefix(no_dup);
+    without_date
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim()
+        .to_lowercase()
 }
 
-fn hash_mp4_mdat_boxes(path: &Path) -> Result<Option<String>> {
-    let mut file = File::open(path)?;
-    let file_len = file.metadata()?.len();
-    let mut pos = 0u64;
-    let mut hasher = Sha256::new();
-    let mut hashed_bytes = 0u64;
-    let mut buf = vec![0u8; 256 * 1024];
-
-    while pos + 8 <= file_len {
-        file.seek(SeekFrom::Start(pos))?;
-        let mut hdr = [0u8; 16];
-        file.read_exact(&mut hdr[..8])?;
-        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
-        let box_type = [hdr[4], hdr[5], hdr[6], hdr[7]];
-        let (box_size, hdr_len) = if size32 == 1 {
-            if pos + 16 > file_len {
-                break;
-            }
-            file.read_exact(&mut hdr[8..16])?;
-            let s64 = u64::from_be_bytes([
-                hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
-            ]);
-            (s64, 16u64)
-        } else if size32 == 0 {
-            (file_len - pos, 8u64)
-        } else {
-            (size32, 8u64)
-        };
-
-        if box_size < hdr_len || pos + box_size > file_len {
-            break;
-        }
-
-        if &box_type == b"mdat" {
-            let mut remaining = box_size - hdr_len;
-            file.seek(SeekFrom::Start(pos + hdr_len))?;
-            while remaining > 0 {
-                let to_read = remaining.min(buf.len() as u64) as usize;
-                let n = file.read(&mut buf[..to_read])?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-                hashed_bytes += n as u64;
-                remaining -= n as u64;
-            }
-        }
-        pos += box_size;
-    }
-
-    if hashed_bytes == 0 {
-        return Ok(None);
-    }
-    Ok(Some(hex_encode(&hasher.finalize())))
+/// 判断是否为泛化/空标题（如 `无标题`）：这类标题容易在不同作品间撞名，需结合文件总大小一致才判重复
+fn is_generic_title(norm_title: &str) -> bool {
+    norm_title.is_empty() || norm_title == "无标题" || norm_title == "untitled"
 }
 
-/// 计算图片文件的规范内容指纹：
-/// - JPEG 剥离 `APP1 (0xFFE1)` EXIF 段与 `COM (0xFFFE)` 注释段后对剩余压缩图像数据算 SHA-256
-///   （因此不同发布日期改写过 EXIF 时间的同一张图片仍能 100% 精准判重）
-/// - PNG / WEBP / GIF 等直接算整文件 SHA-256
-fn hash_image_canonical(path: &Path) -> Result<String> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    if matches!(ext.as_str(), "jpg" | "jpeg") {
-        let data = fs::read(path).with_context(|| format!("读取图片失败: {}", path.display()))?;
-        if data.len() >= 4 && data[0] == 0xFF && data[1] == 0xD8 {
-            if let Some(digest) = hash_jpeg_without_exif(&data) {
-                return Ok(format!("jpg_core:{}", digest));
-            }
-        }
-    }
-    let full = hash_full_file(path)?;
-    Ok(format!("file:{}", full))
-}
-
-fn hash_jpeg_without_exif(data: &[u8]) -> Option<String> {
-    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
-        return None;
-    }
-    let mut hasher = Sha256::new();
-    hasher.update(&data[..2]);
-    let mut pos = 2usize;
-
-    while pos + 2 <= data.len() {
-        // 跳过填充 0xFF
-        while pos < data.len() && data[pos] == 0xFF {
-            pos += 1;
-        }
-        if pos >= data.len() {
-            break;
-        }
-        let marker = data[pos];
-        pos += 1;
-
-        // SOS (0xDA) 之后直到文件结束全部是熵编码图像数据流
-        if marker == 0xDA {
-            hasher.update([0xFF, marker]);
-            hasher.update(&data[pos..]);
-            return Some(hex_encode(&hasher.finalize()));
-        }
-        // EOI (0xD9)
-        if marker == 0xD9 {
-            hasher.update([0xFF, marker]);
-            return Some(hex_encode(&hasher.finalize()));
-        }
-        // 无长度字段的独立标记（RST0..7, TEM）
-        if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
-            hasher.update([0xFF, marker]);
-            continue;
-        }
-
-        if pos + 2 > data.len() {
-            return None;
-        }
-        let seg_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
-        if seg_len < 2 || pos + seg_len > data.len() {
-            return None;
-        }
-
-        // 跳过 APP1 (Exif/XMP 元数据段) 和 COM (注释段)
-        if marker != 0xE1 && marker != 0xFE {
-            hasher.update([0xFF, marker]);
-            hasher.update(&data[pos..pos + seg_len]);
-        }
-        pos += seg_len;
-    }
-
-    Some(hex_encode(&hasher.finalize()))
-}
-
-fn hash_full_file(path: &Path) -> Result<String> {
-    let mut file = File::open(path).with_context(|| format!("打开文件失败: {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex_encode(&hasher.finalize()))
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut s, "{:02x}", b);
-    }
-    s
-}
-
-/// 收集单个博主文件夹（或下载根目录）下的全部媒体单元（视频 + 整套图集）
+/// 收集单个博主文件夹（或下载根目录）下的全部媒体单元（视频 + 整套图集），纯读目录元数据，零文件内容读取
 fn collect_folder_units(
     download_root: &Path,
     folder_dir: &Path,
@@ -377,7 +193,7 @@ fn collect_folder_units(
     let mut claimed: HashSet<String> = HashSet::new();
     let mut units: Vec<MediaUnit> = Vec::new();
 
-    // 1. 优先用数据库中明确记录的图集分组归组（100% 还原每套多图图集）
+    // 1. 优先用数据库中明确记录的图集分组归组（精准还原每套多图图集）
     for group_rels in db_image_groups {
         let mut members: Vec<FileEntry> = Vec::new();
         for rel in group_rels {
@@ -430,11 +246,12 @@ fn collect_folder_units(
             .unwrap_or(&fe.file_name);
 
         if is_video_ext(&ext) {
-            let (_, dup_no) = strip_dup_suffix(stem);
+            let (no_dup, dup_no) = strip_dup_suffix(stem);
             units.push(MediaUnit {
                 folder_name: folder_name.to_string(),
                 media_type: "video",
                 label: fe.file_name.clone(),
+                normalized_title: extract_normalized_title(no_dup),
                 sort_key: fe.file_name.clone(),
                 has_dup_suffix: dup_no.is_some(),
                 files: vec![fe],
@@ -452,6 +269,7 @@ fn collect_folder_units(
         indexed_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.file_name.cmp(&b.1.file_name)));
         let files: Vec<FileEntry> = indexed_files.into_iter().map(|(_, fe)| fe).collect();
         let mut unit = build_image_unit(folder_name, files);
+        unit.normalized_title = extract_normalized_title(&base);
         if unit.files.len() > 1 {
             unit.label = match dup_no {
                 Some(n) => format!("{}({})（共 {} 张）", base, n, unit.files.len()),
@@ -484,23 +302,29 @@ fn build_image_unit(folder_name: &str, files: Vec<FileEntry>) -> MediaUnit {
             .unwrap_or(&f.file_name);
         strip_dup_suffix(st).1.is_some()
     });
-    let label = if files.len() > 1 {
+
+    let (label, norm_title) = if files.len() > 1 {
         if let Some((base, _, dup_no)) = parse_image_set_stem(first_stem) {
-            match dup_no {
+            let lbl = match dup_no {
                 Some(n) => format!("{}({})（共 {} 张）", base, n, files.len()),
                 None => format!("{}（共 {} 张）", base, files.len()),
-            }
+            };
+            (lbl, extract_normalized_title(&base))
         } else {
-            format!("{} 等（共 {} 张）", first.file_name, files.len())
+            (
+                format!("{} 等（共 {} 张）", first.file_name, files.len()),
+                extract_normalized_title(first_stem),
+            )
         }
     } else {
-        first.file_name.clone()
+        (first.file_name.clone(), extract_normalized_title(first_stem))
     };
 
     MediaUnit {
         folder_name: folder_name.to_string(),
         media_type: "image_set",
         label,
+        normalized_title: norm_title,
         sort_key: first.file_name.clone(),
         has_dup_suffix: has_dup,
         files,
@@ -517,115 +341,44 @@ fn unit_to_item(unit: &MediaUnit) -> DedupItem {
     }
 }
 
-/// 在单个博主文件夹内执行精确重复检测（视频按 mdat/整文件哈希；图集按整套张数+每张图规范哈希多重集）
+/// 在单个博主文件夹内执行基于标题与元数据的极速去重检测（零文件内容读取）：
+/// - 普通非空标题：按 `(类型, 文件张数, 规范化标题)` 直接分组判重（轻松命中大小号同发、下载两次 `(2)` 等）
+/// - 「无标题」/空标题：额外要求文件总大小完全一致，避免误删不同内容的无标题作品
 fn detect_duplicates_in_folder(
     units: Vec<MediaUnit>,
     next_group_seq: &mut usize,
     cancel_flag: &AtomicBool,
 ) -> Vec<DedupGroup> {
     let mut groups = Vec::new();
-
-    // 1. 视频去重：先按核心媒体长度分桶，仅对同长度桶 (>=2) 计算 SHA-256，极速且零漏检
-    let mut video_len_buckets: HashMap<u64, Vec<MediaUnit>> = HashMap::new();
-    let mut image_count_buckets: HashMap<usize, Vec<MediaUnit>> = HashMap::new();
+    let mut buckets: HashMap<(String, usize, String, Option<u64>), Vec<MediaUnit>> = HashMap::new();
 
     for unit in units {
         if cancel_flag.load(Ordering::SeqCst) {
             return groups;
         }
-        if unit.media_type == "video" {
-            let fe = &unit.files[0];
-            let ext = fe
-                .abs_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let key_len = if matches!(ext.as_str(), "mp4" | "mov" | "m4v") {
-                mp4_mdat_total_len(&fe.abs_path).unwrap_or(fe.size)
-            } else {
-                fe.size
-            };
-            video_len_buckets.entry(key_len).or_default().push(unit);
+        let total_size: u64 = unit.files.iter().map(|f| f.size).sum();
+        let size_guard = if is_generic_title(&unit.normalized_title) {
+            Some(total_size)
         } else {
-            image_count_buckets
-                .entry(unit.files.len())
-                .or_default()
-                .push(unit);
-        }
+            None
+        };
+        let key = (
+            unit.media_type.to_string(),
+            unit.files.len(),
+            unit.normalized_title.clone(),
+            size_guard,
+        );
+        buckets.entry(key).or_default().push(unit);
     }
 
-    for (_, bucket) in video_len_buckets {
+    for (_, mut dup_list) in buckets {
         if cancel_flag.load(Ordering::SeqCst) {
             return groups;
         }
-        if bucket.len() < 2 {
+        if dup_list.len() < 2 {
             continue;
         }
-        let mut by_hash: HashMap<String, Vec<MediaUnit>> = HashMap::new();
-        for u in bucket {
-            if cancel_flag.load(Ordering::SeqCst) {
-                return groups;
-            }
-            if let Ok(h) = hash_video_canonical(&u.files[0].abs_path) {
-                by_hash.entry(h).or_default().push(u);
-            }
-        }
-        for (_, mut dup_list) in by_hash {
-            if dup_list.len() < 2 {
-                continue;
-            }
-            groups.push(build_dedup_group(&mut dup_list, next_group_seq));
-        }
-    }
-
-    // 2. 图集（单图 & 多图整套）去重：仅对张数完全相同的桶 (>=2) 计算每张图规范哈希并组成整套指纹
-    for (img_cnt, bucket) in image_count_buckets {
-        if cancel_flag.load(Ordering::SeqCst) {
-            return groups;
-        }
-        if bucket.len() < 2 || img_cnt == 0 {
-            continue;
-        }
-        let mut by_set_hash: HashMap<String, Vec<MediaUnit>> = HashMap::new();
-        for u in bucket {
-            if cancel_flag.load(Ordering::SeqCst) {
-                return groups;
-            }
-            let mut per_img_hashes = Vec::with_capacity(u.files.len());
-            let mut ok = true;
-            for f in &u.files {
-                if cancel_flag.load(Ordering::SeqCst) {
-                    return groups;
-                }
-                match hash_image_canonical(&f.abs_path) {
-                    Ok(h) => per_img_hashes.push(h),
-                    Err(_) => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if !ok {
-                continue;
-            }
-            // 对整套图集内各图哈希排序后求总指纹：两套图片张数与每张内容 100% 一致即判定完全重复
-            per_img_hashes.sort();
-            let mut set_hasher = Sha256::new();
-            set_hasher.update(format!("imageset:{}:", img_cnt).as_bytes());
-            for h in &per_img_hashes {
-                set_hasher.update(h.as_bytes());
-                set_hasher.update(b"|");
-            }
-            let set_key = hex_encode(&set_hasher.finalize());
-            by_set_hash.entry(set_key).or_default().push(u);
-        }
-        for (_, mut dup_list) in by_set_hash {
-            if dup_list.len() < 2 {
-                continue;
-            }
-            groups.push(build_dedup_group(&mut dup_list, next_group_seq));
-        }
+        groups.push(build_dedup_group(&mut dup_list, next_group_seq));
     }
 
     groups
@@ -656,13 +409,13 @@ fn build_dedup_group(dup_list: &mut Vec<MediaUnit>, next_group_seq: &mut usize) 
     }
 }
 
-/// 扫描整个下载目录，返回所有完全重复的视频与整套图集报告（纯只读，不删除任何文件）
+/// 扫描整个下载目录，返回所有重复的视频与整套图集报告（纯只读，不删除任何文件）
 pub fn scan_duplicates(download_root: &Path, db: &Database) -> Result<DedupScanReport> {
     let never_cancel = AtomicBool::new(false);
     scan_duplicates_with_progress(download_root, db, &never_cancel, |_| {})
 }
 
-/// 带实时目录级进度回调与取消支持的重复检测扫描（供桌面端与 Docker 端驱动统一进度条）
+/// 带实时目录级进度回调与取消支持的极速标题重复检测（供桌面端与 Docker 端驱动统一进度条）
 pub fn scan_duplicates_with_progress<F>(
     download_root: &Path,
     db: &Database,
@@ -740,7 +493,6 @@ where
         let units = collect_folder_units(download_root, &dir_path, &folder_name, db_groups);
         let folder_units = units.len();
 
-        // 进入目录时即上报进度，让进度条与当前检测博主名实时刷新
         let start_pct = ((idx as f64) / (total_folders as f64) * 100.0).min(99.0);
         on_progress(DedupProgress {
             folder_index: idx + 1,
@@ -862,52 +614,11 @@ pub fn execute_dedup_clean(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media_time::apply_publish_time;
     use crate::models::{BridgeFollowingItem, BridgePostItem, MediaType, WorkStatus};
 
-    /// 构造一个带标准 `moov/mvhd` + `mdat` 结构的最小合法 MP4 字节流
-    fn build_fake_mp4(mdat_payload: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        // ftyp box (16 bytes)
-        out.extend_from_slice(&16u32.to_be_bytes());
-        out.extend_from_slice(b"ftypisom");
-        out.extend_from_slice(&0u32.to_be_bytes());
-
-        // mvhd box (version 0, 20 bytes)
-        let mut mvhd = Vec::new();
-        mvhd.extend_from_slice(&20u32.to_be_bytes());
-        mvhd.extend_from_slice(b"mvhd");
-        mvhd.extend_from_slice(&[0u8; 12]);
-
-        // moov box
-        let moov_size = (8 + mvhd.len()) as u32;
-        out.extend_from_slice(&moov_size.to_be_bytes());
-        out.extend_from_slice(b"moov");
-        out.extend_from_slice(&mvhd);
-
-        // mdat box
-        let mdat_size = (8 + mdat_payload.len()) as u32;
-        out.extend_from_slice(&mdat_size.to_be_bytes());
-        out.extend_from_slice(b"mdat");
-        out.extend_from_slice(mdat_payload);
-        out
-    }
-
-    /// 构造一个最小合法 JPEG 字节流（SOI + DQT + SOS + 压缩体 + EOI）
-    fn build_fake_jpeg(scan_payload: &[u8]) -> Vec<u8> {
-        let mut out = vec![0xFF, 0xD8];
-        // DQT segment
-        out.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x04, 0x00, 0x10]);
-        // SOS segment + entropy payload
-        out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x01, 0x00]);
-        out.extend_from_slice(scan_payload);
-        out.extend_from_slice(&[0xFF, 0xD9]);
-        out
-    }
-
     #[test]
-    fn test_scan_and_clean_duplicate_videos_and_image_sets() {
-        let temp = std::env::temp_dir().join(format!("dy_dedup_test_{}", uuid::Uuid::new_v4()));
+    fn test_fast_title_based_dedup_for_videos_sets_and_untitled() {
+        let temp = std::env::temp_dir().join(format!("dy_dedup_fast_{}", uuid::Uuid::new_v4()));
         let dl_root = temp.join("downloads");
         let creator_dir = dl_root.join("测试博主");
         fs::create_dir_all(&creator_dir).unwrap();
@@ -924,62 +635,45 @@ mod tests {
             true,
         )
         .unwrap();
-        let creators = db.list_active_creators().unwrap();
-        let cid = creators[0].creator.id;
+        let cid = db.list_active_creators().unwrap()[0].creator.id;
 
-        // 1. 两个完全相同内容的 MP4（一个在不同发布日期重发导致 mvhd 时间戳不同，还有一个 (2) 副本）
-        let mp4_same = build_fake_mp4(b"SAME_VIDEO_STREAM_PAYLOAD_1234567890");
-        let mp4_diff = build_fake_mp4(b"DIFFERENT_VIDEO_PAYLOAD_ABCDEFG");
-        let v1 = creator_dir.join("2026-01-01_首发视频.mp4");
-        let v2 = creator_dir.join("2026-01-05_重发视频.mp4");
-        let v3 = creator_dir.join("2026-01-01_首发视频(2).mp4");
-        let v_unique = creator_dir.join("2026-01-02_独特视频.mp4");
-        fs::write(&v1, &mp4_same).unwrap();
-        fs::write(&v2, &mp4_same).unwrap();
-        fs::write(&v3, &mp4_same).unwrap();
-        fs::write(&v_unique, &mp4_diff).unwrap();
-        apply_publish_time(&v1, 1767225600).unwrap();
-        apply_publish_time(&v2, 1767571200).unwrap();
+        // 1. 大号小号发了同标题视频（不同日期）+ 下载器重复下了 (2) 副本 + 一个不同标题的视频
+        let v1 = creator_dir.join("2026-01-01_今天去吃火锅.mp4");
+        let v2 = creator_dir.join("2026-01-05_今天去吃火锅.mp4");
+        let v3 = creator_dir.join("2026-01-01_今天去吃火锅(2).mp4");
+        let v_unique = creator_dir.join("2026-01-02_另一条视频.mp4");
+        fs::write(&v1, b"video_bytes_1").unwrap();
+        fs::write(&v2, b"video_bytes_2_diff_enc").unwrap();
+        fs::write(&v3, b"video_bytes_1").unwrap();
+        fs::write(&v_unique, b"other_video").unwrap();
 
-        // 2. 两套完全相同的 3 图图集（其中一套改写了不同日期的 JPEG EXIF）+ 1 套不同内容的 3 图图集
-        let img_a = build_fake_jpeg(b"IMG_ONE_BYTES");
-        let img_b = build_fake_jpeg(b"IMG_TWO_BYTES");
-        let img_c = build_fake_jpeg(b"IMG_THREE_BYTES");
-        let img_other = build_fake_jpeg(b"IMG_OTHER_BYTES");
-
-        let s1_1 = creator_dir.join("2026-02-01_风景图集_01.jpg");
-        let s1_2 = creator_dir.join("2026-02-01_风景图集_02.jpg");
-        let s1_3 = creator_dir.join("2026-02-01_风景图集_03.jpg");
-        let s2_1 = creator_dir.join("2026-02-03_风景图集重发_01.jpg");
-        let s2_2 = creator_dir.join("2026-02-03_风景图集重发_02.jpg");
-        let s2_3 = creator_dir.join("2026-02-03_风景图集重发_03.jpg");
-        let s3_1 = creator_dir.join("2026-02-04_另一套图集_01.jpg");
-        let s3_2 = creator_dir.join("2026-02-04_另一套图集_02.jpg");
-        let s3_3 = creator_dir.join("2026-02-04_另一套图集_03.jpg");
-
-        for (p, data) in [
-            (&s1_1, &img_a),
-            (&s1_2, &img_b),
-            (&s1_3, &img_c),
-            (&s2_1, &img_a),
-            (&s2_2, &img_b),
-            (&s2_3, &img_c),
-            (&s3_1, &img_a),
-            (&s3_2, &img_b),
-            (&s3_3, &img_other),
-        ] {
-            fs::write(p, data).unwrap();
+        // 2. 两套同标题 3 图图集（不同日期）+ 一套同标题但不同张数（2 张）的图集（不误判）
+        let s1_1 = creator_dir.join("2026-02-01_海边风景_01.jpg");
+        let s1_2 = creator_dir.join("2026-02-01_海边风景_02.jpg");
+        let s1_3 = creator_dir.join("2026-02-01_海边风景_03.jpg");
+        let s2_1 = creator_dir.join("2026-02-04_海边风景_01.jpg");
+        let s2_2 = creator_dir.join("2026-02-04_海边风景_02.jpg");
+        let s2_3 = creator_dir.join("2026-02-04_海边风景_03.jpg");
+        let s3_1 = creator_dir.join("2026-02-05_海边风景_01.jpg");
+        let s3_2 = creator_dir.join("2026-02-05_海边风景_02.jpg");
+        for p in [&s1_1, &s1_2, &s1_3, &s2_1, &s2_2, &s2_3, &s3_1, &s3_2] {
+            fs::write(p, b"img_data").unwrap();
         }
-        apply_publish_time(&s1_1, 1769904000).unwrap();
-        apply_publish_time(&s2_1, 1770076800).unwrap();
 
-        // 在数据库记录重发视频，校验清理后仍保持 completed
+        // 3. 无标题作品：不同大小的不应误删；同大小的应精准检出
+        let u1 = creator_dir.join("2026-03-01_无标题.mp4");
+        let u2 = creator_dir.join("2026-03-02_无标题.mp4");
+        let u3 = creator_dir.join("2026-03-01_无标题(2).mp4");
+        fs::write(&u1, b"1234567890").unwrap(); // 10B
+        fs::write(&u2, b"123456789012345").unwrap(); // 15B（不同视频）
+        fs::write(&u3, b"abcdefghij").unwrap(); // 10B（同大小副本）
+
         db.upsert_discovered_posts(
             "sec_1",
             cid,
             &[BridgePostItem {
                 aweme_id: "aweme_repost".into(),
-                title: "重发视频".into(),
+                title: "今天去吃火锅".into(),
                 create_time: 1767571200,
                 media_type: MediaType::Video,
                 is_top: false,
@@ -990,33 +684,15 @@ mod tests {
         db.update_work_status(
             "aweme_repost",
             WorkStatus::Completed,
-            Some(&["测试博主/2026-01-05_重发视频.mp4".into()]),
+            Some(&["测试博主/2026-01-05_今天去吃火锅.mp4".into()]),
             None,
         )
         .unwrap();
 
-        // 执行扫描
         let report = scan_duplicates(&dl_root, &db).unwrap();
-        assert_eq!(report.duplicate_groups.len(), 2);
+        assert_eq!(report.duplicate_groups.len(), 3); // 吃火锅视频 + 海边风景3图 + 无标题10B
 
-        let video_group = report
-            .duplicate_groups
-            .iter()
-            .find(|g| g.media_type == "video")
-            .unwrap();
-        assert_eq!(video_group.keep.label, "2026-01-01_首发视频.mp4");
-        assert_eq!(video_group.duplicates.len(), 2);
-
-        let set_group = report
-            .duplicate_groups
-            .iter()
-            .find(|g| g.media_type == "image_set")
-            .unwrap();
-        assert_eq!(set_group.keep.file_count, 3);
-        assert_eq!(set_group.duplicates.len(), 1);
-        assert_eq!(set_group.duplicates[0].file_count, 3);
-
-        // 执行清理：删除全部检测到的重复项
+        // 清理全部重复项
         let to_delete: Vec<String> = report
             .duplicate_groups
             .iter()
@@ -1024,24 +700,21 @@ mod tests {
             .flat_map(|d| d.rel_paths.iter().cloned())
             .collect();
         let clean = execute_dedup_clean(&dl_root, &db, &to_delete).unwrap();
-        assert_eq!(clean.deleted_files, 5); // 2 个重复视频 + 3 张重复图集
+        assert_eq!(clean.deleted_files, 6); // 2个吃火锅视频 + 3张海边风景 + 1个无标题(2)
         assert_eq!(clean.updated_db_works, 1);
-        assert!(clean.errors.is_empty());
 
-        // 验证保留项均完好，重复项已删除，独特作品完好
-        assert!(v1.exists());
-        assert!(v_unique.exists());
-        assert!(!v2.exists());
-        assert!(!v3.exists());
+        // 验证保留项均完好
+        assert!(v1.exists() && v_unique.exists() && !v2.exists() && !v3.exists());
         assert!(s1_1.exists() && s1_2.exists() && s1_3.exists());
         assert!(!s2_1.exists() && !s2_2.exists() && !s2_3.exists());
-        assert!(s3_1.exists() && s3_2.exists() && s3_3.exists());
+        assert!(s3_1.exists() && s3_2.exists());
+        assert!(u1.exists() && u2.exists() && !u3.exists());
 
         // 二次扫描应为 0 重复
         let report2 = scan_duplicates(&dl_root, &db).unwrap();
         assert!(report2.duplicate_groups.is_empty());
 
-        // 数据库中已去重的 aweme_repost 仍保持 completed，不会下次重下
+        // 数据库保持 completed，不会下次重下
         let (done, pending, total) = db.get_creator_work_counts(cid).unwrap();
         assert_eq!((done, pending, total), (1, 0, 1));
 

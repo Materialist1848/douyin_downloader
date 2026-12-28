@@ -406,10 +406,10 @@ async function handleOpenFolder() {
 
         <p style="font-size: 13px; color: var(--text-muted); margin: 8px 0 12px;">
           已扫描 {{ dedupReport.scannedFolders }} 个目录 / {{ dedupReport.scannedUnits }} 份作品，
-          发现 <strong>{{ dedupReport.duplicateGroups.length }}</strong> 组内容完全相同的重复项（共
+          按同标题与张数快速匹配到 <strong>{{ dedupReport.duplicateGroups.length }}</strong> 组重复项（共
           <strong>{{ dedupReport.totalDuplicateFiles }}</strong> 个重复文件，可释放
           <strong>{{ formatBytes(dedupReport.totalReclaimableBytes) }}</strong>）。
-          每组将<strong>保留最干净的一份/一套</strong>，清理后数据库记录仍保持已完成，不会在下次同步时重新下载。
+          每组默认<strong>保留最干净的一份/一套</strong>（无标题作品已自动核对大小），清理后数据库记录仍保持已完成，不会在下次同步时重新下载。
         </p>
 
         <div class="dedup-list">
