@@ -273,12 +273,19 @@ export const api = {
       ? invoke<DedupScanReport | null>("get_dedup_report")
       : httpJson<DedupScanReport | null>("/api/dedup/report"),
 
-  cleanDuplicates: async (relPaths: string[]): Promise<DedupCleanResult> =>
+  cleanDuplicates: async (
+    relPaths: string[],
+    options?: { cleanAll?: boolean; excludedGroupIds?: string[] }
+  ): Promise<DedupCleanResult> =>
     isDesktopRuntime()
       ? invoke<DedupCleanResult>("clean_duplicates", { relPaths })
       : httpJson<DedupCleanResult>("/api/dedup/clean", {
           method: "POST",
-          body: JSON.stringify({ relPaths }),
+          body: JSON.stringify(
+            options?.cleanAll
+              ? { cleanAll: true, excludedGroupIds: options.excludedGroupIds || [] }
+              : { relPaths }
+          ),
         }),
 
   getSyncStatus: async (): Promise<SyncSnapshot> =>

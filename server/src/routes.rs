@@ -4,7 +4,7 @@ use crate::scheduler::{
 use axum::{
     extract::{
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
-        Query, State,
+        DefaultBodyLimit, Query, State,
     },
     http::StatusCode,
     response::{
@@ -69,7 +69,10 @@ pub fn build_router(state: Arc<ServerState>, static_dir: PathBuf) -> Router {
         .route("/sync/retry-failed", post(retry_failed_works))
         .route("/dedup/scan", post(scan_duplicates_api))
         .route("/dedup/report", get(get_dedup_report_api))
-        .route("/dedup/clean", post(clean_duplicates_api))
+        .route(
+            "/dedup/clean",
+            post(clean_duplicates_api).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/logs", get(get_logs))
         .with_state(state);
 
@@ -749,7 +752,12 @@ async fn get_dedup_report_api(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CleanDuplicatesReq {
+    #[serde(default)]
     rel_paths: Vec<String>,
+    #[serde(default)]
+    clean_all: bool,
+    #[serde(default)]
+    excluded_group_ids: Vec<String>,
 }
 
 async fn clean_duplicates_api(
@@ -758,7 +766,23 @@ async fn clean_duplicates_api(
 ) -> ApiResult<douyin_core::models::DedupCleanResult> {
     let dl_dir = state.download_dir.clone();
     let db = state.db.clone();
-    let paths = req.rel_paths;
+    let paths: Vec<String> = if req.clean_all {
+        let excluded: std::collections::HashSet<String> =
+            req.excluded_group_ids.into_iter().collect();
+        let report_opt = state.last_dedup_report.lock().ok().and_then(|g| g.clone());
+        match report_opt {
+            Some(rep) => rep
+                .duplicate_groups
+                .into_iter()
+                .filter(|g| !excluded.contains(&g.group_id))
+                .flat_map(|g| g.duplicates.into_iter())
+                .flat_map(|d| d.rel_paths.into_iter())
+                .collect(),
+            None => Vec::new(),
+        }
+    } else {
+        req.rel_paths
+    };
     let res = tokio::task::spawn_blocking(move || {
         douyin_core::dedup::execute_dedup_clean(&dl_dir, &db, &paths)
     })

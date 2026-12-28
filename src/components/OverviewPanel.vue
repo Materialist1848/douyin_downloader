@@ -72,19 +72,48 @@ const totalFailedAll = computed(() =>
   props.creators.reduce((sum, c) => sum + c.failedCount, 0)
 );
 
-// 手动重复检测弹窗状态（扫描过程复用统一进度条，扫描完成后自动弹出）
+// 手动重复检测弹窗状态（扫描过程复用统一进度条，支持数万组分页流畅浏览与全量一键清理）
 const dedupStarting = ref(false);
 const dedupCleaning = ref(false);
 const showDedupModal = ref(false);
-const selectedGroupIds = ref<string[]>([]);
+const dedupSelectAllMode = ref(true);
+const dedupExcludedIds = ref<Set<string>>(new Set());
+const dedupIncludedIds = ref<Set<string>>(new Set());
+const dedupPage = ref(1);
+const DEDUP_PAGE_SIZE = 50;
 
 const dedupReport = computed(() => props.lastDedupReport);
+
+const dedupTotalPages = computed(() => {
+  const len = dedupReport.value?.duplicateGroups.length || 0;
+  return Math.max(1, Math.ceil(len / DEDUP_PAGE_SIZE));
+});
+
+const pagedDedupGroups = computed(() => {
+  const groups = dedupReport.value?.duplicateGroups || [];
+  const start = (dedupPage.value - 1) * DEDUP_PAGE_SIZE;
+  return groups.slice(start, start + DEDUP_PAGE_SIZE);
+});
+
+function isGroupSelected(groupId: string): boolean {
+  if (dedupSelectAllMode.value) {
+    return !dedupExcludedIds.value.has(groupId);
+  }
+  return dedupIncludedIds.value.has(groupId);
+}
+
+function resetDedupSelectionToAll() {
+  dedupSelectAllMode.value = true;
+  dedupExcludedIds.value = new Set();
+  dedupIncludedIds.value = new Set();
+  dedupPage.value = 1;
+}
 
 watch(
   () => props.dedupAutoOpenSeq,
   (seq) => {
     if (seq > 0 && props.lastDedupReport && props.lastDedupReport.duplicateGroups.length > 0) {
-      selectedGroupIds.value = props.lastDedupReport.duplicateGroups.map((g) => g.groupId);
+      resetDedupSelectionToAll();
       showDedupModal.value = true;
     }
   }
@@ -92,28 +121,41 @@ watch(
 
 function openExistingDedupReport() {
   if (!props.lastDedupReport || props.lastDedupReport.duplicateGroups.length === 0) return;
-  selectedGroupIds.value = props.lastDedupReport.duplicateGroups.map((g) => g.groupId);
+  resetDedupSelectionToAll();
   showDedupModal.value = true;
 }
 
+const isAllDedupSelected = computed(() => {
+  const total = dedupReport.value?.duplicateGroups.length || 0;
+  if (total === 0) return false;
+  return (
+    (dedupSelectAllMode.value && dedupExcludedIds.value.size === 0) ||
+    (!dedupSelectAllMode.value && dedupIncludedIds.value.size === total)
+  );
+});
+
 const selectedSummary = computed(() => {
   const report = dedupReport.value;
-  if (!report) return { groups: 0, files: 0, bytes: 0, paths: [] as string[] };
-  const idSet = new Set(selectedGroupIds.value);
+  if (!report) return { groups: 0, files: 0, bytes: 0 };
+  if (dedupSelectAllMode.value && dedupExcludedIds.value.size === 0) {
+    return {
+      groups: report.duplicateGroups.length,
+      files: report.totalDuplicateFiles,
+      bytes: report.totalReclaimableBytes,
+    };
+  }
   let groups = 0;
   let files = 0;
   let bytes = 0;
-  const paths: string[] = [];
   for (const g of report.duplicateGroups) {
-    if (!idSet.has(g.groupId)) continue;
+    if (!isGroupSelected(g.groupId)) continue;
     groups++;
     bytes += g.reclaimableBytes;
     for (const d of g.duplicates) {
       files += d.fileCount;
-      paths.push(...d.relPaths);
     }
   }
-  return { groups, files, bytes, paths };
+  return { groups, files, bytes };
 });
 
 async function handleScanDuplicates() {
@@ -130,32 +172,55 @@ async function handleScanDuplicates() {
 }
 
 function toggleDedupGroup(groupId: string) {
-  const idx = selectedGroupIds.value.indexOf(groupId);
-  if (idx >= 0) {
-    selectedGroupIds.value.splice(idx, 1);
+  if (dedupSelectAllMode.value) {
+    const next = new Set(dedupExcludedIds.value);
+    if (next.has(groupId)) next.delete(groupId);
+    else next.add(groupId);
+    dedupExcludedIds.value = next;
   } else {
-    selectedGroupIds.value.push(groupId);
+    const next = new Set(dedupIncludedIds.value);
+    if (next.has(groupId)) next.delete(groupId);
+    else next.add(groupId);
+    dedupIncludedIds.value = next;
   }
 }
 
 function toggleSelectAllDedup() {
-  const report = dedupReport.value;
-  if (!report) return;
-  if (selectedGroupIds.value.length === report.duplicateGroups.length) {
-    selectedGroupIds.value = [];
+  if (isAllDedupSelected.value) {
+    dedupSelectAllMode.value = false;
+    dedupExcludedIds.value = new Set();
+    dedupIncludedIds.value = new Set();
   } else {
-    selectedGroupIds.value = report.duplicateGroups.map((g) => g.groupId);
+    resetDedupSelectionToAll();
   }
 }
 
 async function handleConfirmDedupClean() {
-  const { paths } = selectedSummary.value;
-  if (paths.length === 0 || dedupCleaning.value) return;
+  const report = dedupReport.value;
+  if (!report || selectedSummary.value.files === 0 || dedupCleaning.value) return;
   dedupCleaning.value = true;
   try {
-    const res = await api.cleanDuplicates(paths);
+    let res;
+    if (dedupSelectAllMode.value) {
+      // Docker 端走极轻量 cleanAll 避免超 2MB 请求体；桌面端仍收集路径
+      const relPaths =
+        props.runtime.mode === "desktop"
+          ? report.duplicateGroups
+              .filter((g) => !dedupExcludedIds.value.has(g.groupId))
+              .flatMap((g) => g.duplicates.flatMap((d) => d.relPaths))
+          : [];
+      res = await api.cleanDuplicates(relPaths, {
+        cleanAll: true,
+        excludedGroupIds: Array.from(dedupExcludedIds.value),
+      });
+    } else {
+      const relPaths = report.duplicateGroups
+        .filter((g) => dedupIncludedIds.value.has(g.groupId))
+        .flatMap((g) => g.duplicates.flatMap((d) => d.relPaths));
+      res = await api.cleanDuplicates(relPaths);
+    }
     showDedupModal.value = false;
-    selectedGroupIds.value = [];
+    resetDedupSelectionToAll();
     emit("clear-dedup-report");
     const errTip = res.errors.length > 0 ? `（另有 ${res.errors.length} 个文件未能删除）` : "";
     emit(
@@ -396,11 +461,7 @@ async function handleOpenFolder() {
             :disabled="dedupCleaning"
             @click="toggleSelectAllDedup"
           >
-            {{
-              selectedGroupIds.length === dedupReport.duplicateGroups.length
-                ? "取消全选"
-                : "全选全部"
-            }}
+            {{ isAllDedupSelected ? "取消全选" : "全选全部" }}
           </button>
         </div>
 
@@ -414,7 +475,7 @@ async function handleOpenFolder() {
 
         <div class="dedup-list">
           <div
-            v-for="group in dedupReport.duplicateGroups"
+            v-for="group in pagedDedupGroups"
             :key="group.groupId"
             class="dedup-group-card"
           >
@@ -422,7 +483,7 @@ async function handleOpenFolder() {
               <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; min-width: 0;">
                 <input
                   type="checkbox"
-                  :checked="selectedGroupIds.includes(group.groupId)"
+                  :checked="isGroupSelected(group.groupId)"
                   style="width: 16px; height: 16px; flex-shrink: 0;"
                   @change="toggleDedupGroup(group.groupId)"
                 />
@@ -451,6 +512,32 @@ async function handleOpenFolder() {
               <span class="dedup-filename">{{ dup.label }}</span>
               <span class="dedup-size">{{ formatBytes(dup.totalBytes) }}</span>
             </div>
+          </div>
+        </div>
+
+        <div
+          v-if="dedupTotalPages > 1"
+          style="display: flex; justify-content: space-between; align-items: center; margin-top: 10px; font-size: 12px; color: var(--text-muted);"
+        >
+          <span>
+            第 {{ dedupPage }} / {{ dedupTotalPages }} 页（每页 {{ DEDUP_PAGE_SIZE }} 组，已勾选
+            {{ selectedSummary.groups }} 组）
+          </span>
+          <div class="btn-group">
+            <button
+              class="btn btn-sm"
+              :disabled="dedupPage <= 1"
+              @click="dedupPage -= 1"
+            >
+              上一页
+            </button>
+            <button
+              class="btn btn-sm"
+              :disabled="dedupPage >= dedupTotalPages"
+              @click="dedupPage += 1"
+            >
+              下一页
+            </button>
           </div>
         </div>
 
