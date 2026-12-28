@@ -6,9 +6,45 @@ use crate::routes::build_router;
 use crate::scheduler::{start_background_scheduler, ServerState};
 use douyin_core::config_sync;
 use douyin_core::db::Database;
-use std::net::SocketAddr;
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// 创建兼容 IPv4 + IPv6 双栈的 TCP 监听器（绑定 `[::]:port` 并显式关闭 `IPV6_V6ONLY`）
+/// 若宿主机内核完全禁用了 IPv6，则自动回退到 `0.0.0.0:port`
+async fn bind_dual_stack_listener(port: u16) -> std::io::Result<(tokio::net::TcpListener, String)> {
+    let try_v6 = (|| -> std::io::Result<std::net::TcpListener> {
+        let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+        // 强制开启 IPv4/IPv6 双栈接收，无视系统 net.ipv6.bindv6only 默认值
+        socket.set_only_v6(false)?;
+        socket.set_reuse_address(true)?;
+        socket.set_nonblocking(true)?;
+        let addr = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0);
+        socket.bind(&SockAddr::from(addr))?;
+        socket.listen(1024)?;
+        Ok(socket.into())
+    })();
+
+    match try_v6 {
+        Ok(std_listener) => {
+            let listener = tokio::net::TcpListener::from_std(std_listener)?;
+            Ok((
+                listener,
+                format!("http://[::]:{} (IPv4 + IPv6 dual-stack)", port),
+            ))
+        }
+        Err(v6_err) => {
+            eprintln!(
+                "[douyin-server] IPv6 dual-stack bind unavailable ({}), falling back to 0.0.0.0:{}",
+                v6_err, port
+            );
+            let addr = SocketAddr::from(([0, 0, 0, 0], port));
+            let listener = tokio::net::TcpListener::bind(addr).await?;
+            Ok((listener, format!("http://0.0.0.0:{} (IPv4 only)", port)))
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() {
@@ -76,12 +112,11 @@ async fn main() {
     start_background_scheduler(state.clone());
 
     let app = build_router(state, static_dir);
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    println!("[douyin-server] WebUI listening on http://0.0.0.0:{}", port);
-
-    let listener = tokio::net::TcpListener::bind(addr)
+    let (listener, listen_desc) = bind_dual_stack_listener(port)
         .await
         .expect("绑定监听端口失败");
+    println!("[douyin-server] WebUI listening on {}", listen_desc);
+
     axum::serve(listener, app)
         .await
         .expect("Web 服务运行失败");
