@@ -194,12 +194,11 @@ async function handleSyncCreator(item: CreatorWithAccounts) {
   <div>
     <div class="page-header">
       <h2 class="page-title">博主与大小号管理</h2>
-      <div class="btn-group">
+      <div class="btn-group creators-toolbar">
         <input
           v-model="keyword"
-          class="input"
+          class="input search-input"
           placeholder="搜索博主名 / 文件夹 / sec_uid..."
-          style="width: 240px;"
         />
         <button class="btn" @click="openAddModal(null)">+ 手动添加博主/小号</button>
         <button
@@ -225,17 +224,17 @@ async function handleSyncCreator(item: CreatorWithAccounts) {
     </div>
 
     <div v-for="item in filteredCreators" :key="item.creator.id" class="card">
-      <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;">
-        <div style="display: flex; align-items: flex-start; gap: 10px;">
+      <div class="creator-card-layout">
+        <div class="creator-card-main">
           <input
             type="checkbox"
             :checked="selectedIds.includes(item.creator.id)"
-            style="margin-top: 4px; width: 16px; height: 16px; cursor: pointer;"
+            style="margin-top: 4px; width: 16px; height: 16px; cursor: pointer; flex-shrink: 0;"
             @change="toggleSelect(item.creator.id)"
           />
-          <div>
+          <div style="min-width: 0; flex: 1;">
             <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-              <strong style="font-size: 16px;">{{ item.creator.displayName }}</strong>
+              <strong style="font-size: 16px; word-break: break-word;">{{ item.creator.displayName }}</strong>
               <span class="badge badge-blue">文件夹：{{ item.creator.folderName }}</span>
               <span class="badge badge-green">已下载 {{ item.totalDownloaded }}</span>
               <span v-if="item.pendingCount > 0" class="badge badge-amber">
@@ -251,12 +250,12 @@ async function handleSyncCreator(item: CreatorWithAccounts) {
               <div
                 v-for="acc in item.accounts"
                 :key="acc.secUid"
-                style="display: flex; align-items: center; gap: 8px; font-size: 13px; background: var(--surface-alt); padding: 6px 10px; border-radius: 6px; border: 1px solid #eef2f7;"
+                class="account-item-row"
               >
                 <span class="badge" :class="acc.label === '主号' ? 'badge-blue' : ''">
                   {{ acc.label }}
                 </span>
-                <strong>{{ acc.nickname }}</strong>
+                <strong style="word-break: break-word;">{{ acc.nickname }}</strong>
                 <span style="color: var(--text-muted); font-size: 12px;">
                   ({{ acc.source === 'manual' ? '手动绑定' : '关注同步' }} · 已下 {{ acc.downloadedCount }})
                 </span>
@@ -266,7 +265,7 @@ async function handleSyncCreator(item: CreatorWithAccounts) {
                 >
                   · 上次扫描 {{ acc.lastSyncedAt }}
                 </span>
-                <div style="margin-left: auto; display: flex; gap: 6px;">
+                <div class="account-item-actions">
                   <button
                     v-if="item.accounts.length > 1"
                     class="btn btn-sm"
@@ -287,7 +286,7 @@ async function handleSyncCreator(item: CreatorWithAccounts) {
           </div>
         </div>
 
-        <div class="btn-group" style="flex-shrink: 0;">
+        <div class="btn-group creator-card-actions">
           <button class="btn btn-sm btn-primary" @click="handleSyncCreator(item)">
             同步此博主
           </button>

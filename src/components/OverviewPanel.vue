@@ -188,7 +188,7 @@ async function handleOpenFolder() {
         <div class="progress-fill" :style="{ width: `${Math.min(100, status.currentFileProgress)}%` }" />
       </div>
 
-      <div style="font-size: 12px; color: var(--text-muted); display: flex; justify-content: space-between;">
+      <div class="task-footer-meta">
         <span>下载规则：下完当前博主全部作品再切下一个 · 动态图仅存静态图 · 元数据时间自动改为发布时间</span>
         <span v-if="status.lastFinishedAt">上次完成：{{ status.lastFinishedAt }}</span>
       </div>

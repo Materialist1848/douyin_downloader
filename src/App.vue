@@ -134,6 +134,20 @@ onUnmounted(() => {
 
 <template>
   <div class="layout">
+    <!-- 手机竖屏顶部状态栏（桌面端自动隐藏） -->
+    <header class="mobile-header">
+      <div class="mobile-brand">
+        <strong>抖音关注下载器</strong>
+        <span>{{ runtime.mode === "docker" ? "Docker WebUI" : "桌面端" }}</span>
+      </div>
+      <button class="mobile-account-pill" @click="activeTab = 'login'">
+        <span class="status-dot" :class="login.loggedIn ? 'dot-online' : 'dot-offline'" />
+        <span class="mobile-account-name">
+          {{ login.loggedIn ? login.nickname : "未登录" }}
+        </span>
+      </button>
+    </header>
+
     <aside class="sidebar">
       <div class="brand">
         抖音关注下载器
@@ -147,28 +161,32 @@ onUnmounted(() => {
         :class="{ active: activeTab === 'overview' }"
         @click="activeTab = 'overview'"
       >
-        总览与任务
+        <span class="nav-label-full">总览与任务</span>
+        <span class="nav-label-short">总览</span>
       </button>
       <button
         class="nav-item"
         :class="{ active: activeTab === 'creators' }"
         @click="activeTab = 'creators'"
       >
-        博主与大小号 ({{ creators.length }})
+        <span class="nav-label-full">博主与大小号 ({{ creators.length }})</span>
+        <span class="nav-label-short">博主({{ creators.length }})</span>
       </button>
       <button
         class="nav-item"
         :class="{ active: activeTab === 'login' }"
         @click="activeTab = 'login'"
       >
-        账号登录
+        <span class="nav-label-full">账号登录</span>
+        <span class="nav-label-short">登录</span>
       </button>
       <button
         class="nav-item"
         :class="{ active: activeTab === 'settings' }"
         @click="activeTab = 'settings'"
       >
-        软件设置
+        <span class="nav-label-full">软件设置</span>
+        <span class="nav-label-short">设置</span>
       </button>
 
       <div class="sidebar-footer">

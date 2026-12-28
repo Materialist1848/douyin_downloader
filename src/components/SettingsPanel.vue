@@ -154,14 +154,14 @@ async function handleImportFile(ev: Event) {
     <div class="card">
       <h3 class="card-title">自动同步时间设置</h3>
 
-      <div class="form-row">
+      <div class="form-row form-row-inline">
         <div>
           <strong>开启定时自动巡检</strong>
           <div class="form-desc">
             后台按设定时间自动检查关注列表变动（新增自动入队，取关移出清单但保留文件）并增量下载新作品。
           </div>
         </div>
-        <input v-model="form.autoSyncEnabled" type="checkbox" style="width: 18px; height: 18px;" />
+        <input v-model="form.autoSyncEnabled" type="checkbox" style="width: 18px; height: 18px; flex-shrink: 0;" />
       </div>
 
       <div class="form-row">
@@ -264,8 +264,7 @@ async function handleImportFile(ev: Event) {
         </div>
         <input
           v-model="form.configSyncPath"
-          class="input"
-          style="width: 380px;"
+          class="input settings-wide-input"
           placeholder="留空则仅保存到本机默认配置目录"
         />
       </div>
@@ -294,11 +293,11 @@ async function handleImportFile(ev: Event) {
             </template>
           </div>
         </div>
-        <div style="display: flex; gap: 8px; width: 420px; flex-shrink: 0;">
+        <div class="settings-dir-box">
           <input
             v-model="form.downloadDir"
             class="input"
-            style="flex: 1;"
+            style="flex: 1; min-width: 0;"
             :disabled="runtime.downloadDirLocked"
           />
           <button v-if="!runtime.downloadDirLocked" class="btn" @click="chooseDir">选择目录</button>
