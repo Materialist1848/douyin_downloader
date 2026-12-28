@@ -469,6 +469,73 @@ body,
   flex-shrink: 0;
 }
 
+.dedup-modal {
+  width: 680px;
+  max-width: 94vw;
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.dedup-list {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-right: 2px;
+}
+
+.dedup-group-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--surface-alt);
+}
+
+.dedup-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.dedup-keep-row,
+.dedup-del-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  margin-top: 4px;
+}
+
+.dedup-keep-row {
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+}
+
+.dedup-del-row {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+}
+
+.dedup-filename {
+  flex: 1;
+  min-width: 0;
+  word-break: break-all;
+  color: var(--text);
+}
+
+.dedup-size {
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 /* ===========================
    手机竖屏与窄屏响应式适配 (<= 768px)
    =========================== */

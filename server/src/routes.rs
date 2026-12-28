@@ -65,6 +65,8 @@ pub fn build_router(state: Arc<ServerState>, static_dir: PathBuf) -> Router {
         .route("/sync/start", post(start_sync_now))
         .route("/sync/stop", post(stop_sync))
         .route("/sync/retry-failed", post(retry_failed_works))
+        .route("/dedup/scan", post(scan_duplicates_api))
+        .route("/dedup/clean", post(clean_duplicates_api))
         .route("/logs", get(get_logs))
         .with_state(state);
 
@@ -721,6 +723,61 @@ async fn retry_failed_works(State(state): State<Arc<ServerState>>) -> ApiResult<
         .add_log("info", &format!("已将 {} 条失败作品重新加入下载队列", count));
     state.emit_event(ServerEvent::CreatorsUpdated);
     Ok(Json(count))
+}
+
+async fn scan_duplicates_api(
+    State(state): State<Arc<ServerState>>,
+) -> ApiResult<douyin_core::models::DedupScanReport> {
+    let dl_dir = state.download_dir.clone();
+    let db = state.db.clone();
+    let report = tokio::task::spawn_blocking(move || douyin_core::dedup::scan_duplicates(&dl_dir, &db))
+        .await
+        .map_err(err_500)?
+        .map_err(err_500)?;
+    state.db.add_log(
+        "info",
+        &format!(
+            "重复检测完成：扫描 {} 个目录 / {} 份作品，发现 {} 组重复（{} 个重复文件，可释放 {:.2} MB）",
+            report.scanned_folders,
+            report.scanned_units,
+            report.duplicate_groups.len(),
+            report.total_duplicate_files,
+            report.total_reclaimable_bytes as f64 / (1024.0 * 1024.0)
+        ),
+    );
+    state.emit_event(ServerEvent::CreatorsUpdated);
+    Ok(Json(report))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CleanDuplicatesReq {
+    rel_paths: Vec<String>,
+}
+
+async fn clean_duplicates_api(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<CleanDuplicatesReq>,
+) -> ApiResult<douyin_core::models::DedupCleanResult> {
+    let dl_dir = state.download_dir.clone();
+    let db = state.db.clone();
+    let paths = req.rel_paths;
+    let res = tokio::task::spawn_blocking(move || {
+        douyin_core::dedup::execute_dedup_clean(&dl_dir, &db, &paths)
+    })
+    .await
+    .map_err(err_500)?
+    .map_err(err_500)?;
+    state.db.add_log(
+        "info",
+        &format!(
+            "去重清理完成：已删除 {} 个重复文件，释放 {:.2} MB 空间（保留每组唯一一份/一套）",
+            res.deleted_files,
+            res.reclaimed_bytes as f64 / (1024.0 * 1024.0)
+        ),
+    );
+    state.emit_event(ServerEvent::CreatorsUpdated);
+    Ok(Json(res))
 }
 
 #[derive(Deserialize)]

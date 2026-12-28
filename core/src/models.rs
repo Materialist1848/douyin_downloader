@@ -384,3 +384,51 @@ pub struct RuntimeInfo {
     pub default_config_path: String,
     pub download_dir_locked: bool,
 }
+
+/// 单个待去重的作品单元（1 个视频文件，或 1 套图集的全部图片文件）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DedupItem {
+    /// 展示名称（例如 `2026-01-01_标题.mp4` 或 `2026-01-01_标题（共 4 张）`）
+    pub label: String,
+    /// 相对于下载根目录的文件路径列表（统一使用 `/` 分隔）
+    pub rel_paths: Vec<String>,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub has_dup_suffix: bool,
+}
+
+/// 一组内容完全相同的重复作品（保留 1 份/套，其余待清理）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DedupGroup {
+    pub group_id: String,
+    pub folder_name: String,
+    /// `"video"` 或 `"image_set"`
+    pub media_type: String,
+    pub keep: DedupItem,
+    pub duplicates: Vec<DedupItem>,
+    pub reclaimable_bytes: u64,
+}
+
+/// 手动重复检测报告
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DedupScanReport {
+    pub scanned_folders: usize,
+    pub scanned_units: usize,
+    pub duplicate_groups: Vec<DedupGroup>,
+    pub total_duplicate_units: usize,
+    pub total_duplicate_files: usize,
+    pub total_reclaimable_bytes: u64,
+}
+
+/// 执行去重清理的结果摘要
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DedupCleanResult {
+    pub deleted_files: usize,
+    pub reclaimed_bytes: u64,
+    pub updated_db_works: usize,
+    pub errors: Vec<String>,
+}

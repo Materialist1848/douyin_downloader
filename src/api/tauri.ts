@@ -4,6 +4,8 @@ import type {
   Account,
   AppSettings,
   CreatorWithAccounts,
+  DedupCleanResult,
+  DedupScanReport,
   ImportBackupResult,
   LogEntry,
   LoginProfile,
@@ -260,6 +262,19 @@ export const api = {
       ? invoke<number>("retry_failed_works")
       : httpJson<number>("/api/sync/retry-failed", { method: "POST" }),
 
+  scanDuplicates: async (): Promise<DedupScanReport> =>
+    isDesktopRuntime()
+      ? invoke<DedupScanReport>("scan_duplicates")
+      : httpJson<DedupScanReport>("/api/dedup/scan", { method: "POST" }),
+
+  cleanDuplicates: async (relPaths: string[]): Promise<DedupCleanResult> =>
+    isDesktopRuntime()
+      ? invoke<DedupCleanResult>("clean_duplicates", { relPaths })
+      : httpJson<DedupCleanResult>("/api/dedup/clean", {
+          method: "POST",
+          body: JSON.stringify({ relPaths }),
+        }),
+
   getSyncStatus: async (): Promise<SyncSnapshot> =>
     isDesktopRuntime()
       ? invoke<SyncSnapshot>("get_sync_status")
@@ -291,6 +306,14 @@ export function formatSpeed(bps: number): string {
   if (bps < 1024) return `${bps} B/s`;
   if (bps < 1024 * 1024) return `${(bps / 1024).toFixed(1)} KB/s`;
   return `${(bps / (1024 * 1024)).toFixed(2)} MB/s`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 /** 通用触发浏览器下载 `config.json`（桌面端 WebView2 与浏览器 WebUI 均可直接弹出保存下载） */

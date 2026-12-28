@@ -109,3 +109,36 @@ export interface LoginScreenshot {
   pageTitle?: string;
   pageUrl?: string;
 }
+
+export interface DedupItem {
+  label: string;
+  relPaths: string[];
+  fileCount: number;
+  totalBytes: number;
+  hasDupSuffix: boolean;
+}
+
+export interface DedupGroup {
+  groupId: string;
+  folderName: string;
+  mediaType: "video" | "image_set" | string;
+  keep: DedupItem;
+  duplicates: DedupItem[];
+  reclaimableBytes: number;
+}
+
+export interface DedupScanReport {
+  scannedFolders: number;
+  scannedUnits: number;
+  duplicateGroups: DedupGroup[];
+  totalDuplicateUnits: number;
+  totalDuplicateFiles: number;
+  totalReclaimableBytes: number;
+}
+
+export interface DedupCleanResult {
+  deletedFiles: number;
+  reclaimedBytes: number;
+  updatedDbWorks: number;
+  errors: string[];
+}

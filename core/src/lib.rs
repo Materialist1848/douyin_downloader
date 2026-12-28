@@ -1,6 +1,7 @@
 pub mod api_script;
 pub mod config_sync;
 pub mod db;
+pub mod dedup;
 pub mod downloader;
 pub mod media_time;
 pub mod models;

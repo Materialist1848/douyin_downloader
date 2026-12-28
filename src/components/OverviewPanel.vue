@@ -1,7 +1,14 @@
 <script setup lang="ts">
-import { computed } from "vue";
-import { api, formatSpeed } from "../api/tauri";
-import type { CreatorWithAccounts, LogEntry, LoginProfile, RuntimeInfo, SyncSnapshot } from "../types";
+import { computed, ref } from "vue";
+import { api, formatBytes, formatSpeed } from "../api/tauri";
+import type {
+  CreatorWithAccounts,
+  DedupScanReport,
+  LogEntry,
+  LoginProfile,
+  RuntimeInfo,
+  SyncSnapshot,
+} from "../types";
 
 const props = defineProps<{
   runtime: RuntimeInfo;
@@ -34,6 +41,98 @@ const totalAccountsAll = computed(() =>
 const totalFailedAll = computed(() =>
   props.creators.reduce((sum, c) => sum + c.failedCount, 0)
 );
+
+// 手动重复检测弹窗状态
+const dedupScanning = ref(false);
+const dedupCleaning = ref(false);
+const showDedupModal = ref(false);
+const dedupReport = ref<DedupScanReport | null>(null);
+const selectedGroupIds = ref<string[]>([]);
+
+const selectedSummary = computed(() => {
+  const report = dedupReport.value;
+  if (!report) return { groups: 0, files: 0, bytes: 0, paths: [] as string[] };
+  const idSet = new Set(selectedGroupIds.value);
+  let groups = 0;
+  let files = 0;
+  let bytes = 0;
+  const paths: string[] = [];
+  for (const g of report.duplicateGroups) {
+    if (!idSet.has(g.groupId)) continue;
+    groups++;
+    bytes += g.reclaimableBytes;
+    for (const d of g.duplicates) {
+      files += d.fileCount;
+      paths.push(...d.relPaths);
+    }
+  }
+  return { groups, files, bytes, paths };
+});
+
+async function handleScanDuplicates() {
+  if (dedupScanning.value) return;
+  dedupScanning.value = true;
+  try {
+    const report = await api.scanDuplicates();
+    dedupReport.value = report;
+    if (report.duplicateGroups.length === 0) {
+      emit(
+        "toast",
+        `重复检测完成：已扫 ${report.scannedFolders} 个目录 / ${report.scannedUnits} 份作品，未发现完全重复的视频或图集`
+      );
+      showDedupModal.value = false;
+    } else {
+      selectedGroupIds.value = report.duplicateGroups.map((g) => g.groupId);
+      showDedupModal.value = true;
+    }
+    emit("refresh");
+  } catch (e) {
+    emit("toast", `重复检测失败：${String(e)}`);
+  } finally {
+    dedupScanning.value = false;
+  }
+}
+
+function toggleDedupGroup(groupId: string) {
+  const idx = selectedGroupIds.value.indexOf(groupId);
+  if (idx >= 0) {
+    selectedGroupIds.value.splice(idx, 1);
+  } else {
+    selectedGroupIds.value.push(groupId);
+  }
+}
+
+function toggleSelectAllDedup() {
+  const report = dedupReport.value;
+  if (!report) return;
+  if (selectedGroupIds.value.length === report.duplicateGroups.length) {
+    selectedGroupIds.value = [];
+  } else {
+    selectedGroupIds.value = report.duplicateGroups.map((g) => g.groupId);
+  }
+}
+
+async function handleConfirmDedupClean() {
+  const { paths } = selectedSummary.value;
+  if (paths.length === 0 || dedupCleaning.value) return;
+  dedupCleaning.value = true;
+  try {
+    const res = await api.cleanDuplicates(paths);
+    showDedupModal.value = false;
+    dedupReport.value = null;
+    selectedGroupIds.value = [];
+    const errTip = res.errors.length > 0 ? `（另有 ${res.errors.length} 个文件未能删除）` : "";
+    emit(
+      "toast",
+      `去重完成：已删除 ${res.deletedFiles} 个重复文件，释放 ${formatBytes(res.reclaimedBytes)} 空间${errTip}`
+    );
+    emit("refresh");
+  } catch (e) {
+    emit("toast", `执行去重失败：${String(e)}`);
+  } finally {
+    dedupCleaning.value = false;
+  }
+}
 
 async function handleStartSync() {
   if (!props.login.loggedIn) {
@@ -103,6 +202,13 @@ async function handleOpenFolder() {
       <div class="btn-group">
         <button v-if="runtime.mode === 'desktop'" class="btn" @click="handleOpenFolder">
           打开下载目录
+        </button>
+        <button
+          class="btn"
+          :disabled="dedupScanning"
+          @click="handleScanDuplicates"
+        >
+          {{ dedupScanning ? "正在检测重复..." : "重复检测" }}
         </button>
         <button
           v-if="totalFailedAll > 0 && !isRunning"
@@ -212,6 +318,97 @@ async function handleOpenFolder() {
         >
           <span class="log-time">[{{ item.createdAt }}]</span>
           <span>{{ item.message }}</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 手动重复检测与清理确认弹窗 -->
+    <div
+      v-if="showDedupModal && dedupReport"
+      class="modal-mask"
+      @click.self="!dedupCleaning && (showDedupModal = false)"
+    >
+      <div class="modal-box dedup-modal">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+          <h3 class="card-title" style="margin: 0;">重复视频 / 图集检测结果</h3>
+          <button
+            class="btn btn-sm"
+            :disabled="dedupCleaning"
+            @click="toggleSelectAllDedup"
+          >
+            {{
+              selectedGroupIds.length === dedupReport.duplicateGroups.length
+                ? "取消全选"
+                : "全选全部"
+            }}
+          </button>
+        </div>
+
+        <p style="font-size: 13px; color: var(--text-muted); margin: 8px 0 12px;">
+          已扫描 {{ dedupReport.scannedFolders }} 个目录 / {{ dedupReport.scannedUnits }} 份作品，
+          发现 <strong>{{ dedupReport.duplicateGroups.length }}</strong> 组内容完全相同的重复项（共
+          <strong>{{ dedupReport.totalDuplicateFiles }}</strong> 个重复文件，可释放
+          <strong>{{ formatBytes(dedupReport.totalReclaimableBytes) }}</strong>）。
+          每组将<strong>保留最干净的一份/一套</strong>，清理后数据库记录仍保持已完成，不会在下次同步时重新下载。
+        </p>
+
+        <div class="dedup-list">
+          <div
+            v-for="group in dedupReport.duplicateGroups"
+            :key="group.groupId"
+            class="dedup-group-card"
+          >
+            <div class="dedup-group-header">
+              <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; min-width: 0;">
+                <input
+                  type="checkbox"
+                  :checked="selectedGroupIds.includes(group.groupId)"
+                  style="width: 16px; height: 16px; flex-shrink: 0;"
+                  @change="toggleDedupGroup(group.groupId)"
+                />
+                <strong style="word-break: break-word;">{{ group.folderName }}</strong>
+                <span class="badge badge-blue">
+                  {{ group.mediaType === "video" ? "视频" : "整套图集" }}
+                </span>
+              </label>
+              <span class="badge badge-amber">
+                可释放 {{ formatBytes(group.reclaimableBytes) }}
+              </span>
+            </div>
+
+            <div class="dedup-keep-row">
+              <span class="badge badge-green">保留</span>
+              <span class="dedup-filename">{{ group.keep.label }}</span>
+              <span class="dedup-size">{{ formatBytes(group.keep.totalBytes) }}</span>
+            </div>
+
+            <div
+              v-for="(dup, idx) in group.duplicates"
+              :key="idx"
+              class="dedup-del-row"
+            >
+              <span class="badge badge-red">将删除</span>
+              <span class="dedup-filename">{{ dup.label }}</span>
+              <span class="dedup-size">{{ formatBytes(dup.totalBytes) }}</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="btn-group" style="justify-content: flex-end; margin-top: 14px;">
+          <button class="btn" :disabled="dedupCleaning" @click="showDedupModal = false">
+            取消
+          </button>
+          <button
+            class="btn btn-danger"
+            :disabled="dedupCleaning || selectedSummary.files === 0"
+            @click="handleConfirmDedupClean"
+          >
+            {{
+              dedupCleaning
+                ? "正在清理..."
+                : `确认去重（删 ${selectedSummary.files} 个文件，释放 ${formatBytes(selectedSummary.bytes)}）`
+            }}
+          </button>
         </div>
       </div>
     </div>

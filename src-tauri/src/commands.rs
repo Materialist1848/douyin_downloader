@@ -7,7 +7,8 @@ use douyin_core::api_script::resolve_sec_uid_from_input;
 use douyin_core::config_sync;
 use douyin_core::models::{
     Account, AppSettings, BridgeFollowingItem, BridgePostItem, CreatorWithAccounts,
-    ImportBackupResult, LogEntry, LoginProfile, MergeResult, RuntimeInfo, SyncSnapshot,
+    DedupCleanResult, DedupScanReport, ImportBackupResult, LogEntry, LoginProfile, MergeResult,
+    RuntimeInfo, SyncSnapshot,
 };
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -592,4 +593,64 @@ pub async fn bridge_report_captcha(
 ) -> Result<(), String> {
     state.trigger_captcha_pause(&app, &reason);
     Ok(())
+}
+
+/// 手动扫描下载目录中的完全重复视频与整套重复图集（后台线程执行，不阻塞 UI）
+#[tauri::command]
+pub async fn scan_duplicates(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<DedupScanReport, String> {
+    let settings = state.db.get_settings().map_err(|e| e.to_string())?;
+    let dl_dir = PathBuf::from(settings.download_dir);
+    let state_clone = state.inner().clone();
+    let report = tokio::task::spawn_blocking(move || {
+        douyin_core::dedup::scan_duplicates(&dl_dir, &state_clone.db)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    state.db.add_log(
+        "info",
+        &format!(
+            "重复检测完成：扫描 {} 个目录 / {} 份作品，发现 {} 组重复（{} 个重复文件，可释放 {:.2} MB）",
+            report.scanned_folders,
+            report.scanned_units,
+            report.duplicate_groups.len(),
+            report.total_duplicate_files,
+            report.total_reclaimable_bytes as f64 / (1024.0 * 1024.0)
+        ),
+    );
+    let _ = app.emit("creators-updated", ());
+    Ok(report)
+}
+
+/// 确认执行重复文件清理（只保留每组一份/一套）
+#[tauri::command]
+pub async fn clean_duplicates(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    rel_paths: Vec<String>,
+) -> Result<DedupCleanResult, String> {
+    let settings = state.db.get_settings().map_err(|e| e.to_string())?;
+    let dl_dir = PathBuf::from(settings.download_dir);
+    let state_clone = state.inner().clone();
+    let res = tokio::task::spawn_blocking(move || {
+        douyin_core::dedup::execute_dedup_clean(&dl_dir, &state_clone.db, &rel_paths)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    state.db.add_log(
+        "info",
+        &format!(
+            "去重清理完成：已删除 {} 个重复文件，释放 {:.2} MB 空间（保留每组唯一一份/一套）",
+            res.deleted_files,
+            res.reclaimed_bytes as f64 / (1024.0 * 1024.0)
+        ),
+    );
+    let _ = app.emit("creators-updated", ());
+    Ok(res)
 }

@@ -1362,6 +1362,69 @@ impl Database {
         )?;
         Ok(count)
     }
+
+    /// 获取全部已完成作品的保存文件分组（用于去重扫描时精准识别多图图集归属）
+    pub fn list_completed_work_file_groups(&self) -> Result<Vec<(String, String, Vec<String>)>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("数据库锁异常"))?;
+        let mut stmt = conn.prepare(
+            "SELECT aweme_id, media_type, saved_files_json
+             FROM works
+             WHERE status = 'completed' AND saved_files_json != '[]'",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let aweme_id: String = row.get(0)?;
+            let media_type: String = row.get(1)?;
+            let files_json: String = row.get(2)?;
+            let files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
+            Ok((aweme_id, media_type, files))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// 清理已被去重删除的文件路径记录（保持 `status = 'completed'` 不变，防止下次同步将重复作品重新下载回来）
+    pub fn prune_deleted_saved_files(&self, deleted_rel_paths: &HashSet<String>) -> Result<usize> {
+        if deleted_rel_paths.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().map_err(|_| anyhow!("数据库锁异常"))?;
+        let mut stmt = conn.prepare(
+            "SELECT aweme_id, saved_files_json
+             FROM works
+             WHERE status = 'completed' AND saved_files_json != '[]'",
+        )?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+
+        let now = Self::now_str();
+        let mut updated = 0usize;
+        for (aweme_id, files_json) in rows {
+            let files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
+            let remaining: Vec<String> = files
+                .iter()
+                .filter(|f| {
+                    let norm = f.replace('\\', "/");
+                    !deleted_rel_paths.contains(&norm)
+                })
+                .cloned()
+                .collect();
+            if remaining.len() != files.len() {
+                let new_json = serde_json::to_string(&remaining).unwrap_or_else(|_| "[]".into());
+                conn.execute(
+                    "UPDATE works SET saved_files_json = ?1, updated_at = ?2 WHERE aweme_id = ?3",
+                    params![new_json, now, aweme_id],
+                )?;
+                updated += 1;
+            }
+        }
+        Ok(updated)
+    }
 }
 
 /// 移动文件时的重名冲突处理
