@@ -8,9 +8,9 @@ use chrono::Local;
 use douyin_core::api_script::resolve_sec_uid_from_input;
 use douyin_core::config_sync;
 use douyin_core::models::{
-    Account, AppSettings, BridgeFollowingItem, BridgePostItem, CreatorWithAccounts,
-    DedupCleanResult, DedupScanReport, ImportBackupResult, LogEntry, LoginProfile, MergeResult,
-    RuntimeInfo, SyncSnapshot,
+    Account, AppSettings, BridgeFollowingItem, BridgePostItem, CreatorLedgerEntry,
+    CreatorLedgerSyncResult, CreatorWithAccounts, DedupCleanResult, DedupScanReport,
+    ImportBackupResult, LogEntry, LoginProfile, MergeResult, RuntimeInfo, SyncSnapshot,
 };
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -595,6 +595,94 @@ pub async fn bridge_report_captcha(
 ) -> Result<(), String> {
     state.trigger_captcha_pause(&app, &reason);
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatorLedgerResp {
+    pub folder_name: String,
+    pub ledger_file_name: String,
+    pub entries: Vec<CreatorLedgerEntry>,
+}
+
+/// 读取（或从磁盘补齐）单个博主文件夹下的 `已下载记录.csv`
+#[tauri::command]
+pub async fn get_creator_ledger(
+    state: State<'_, Arc<AppState>>,
+    creator_id: i64,
+    sync: bool,
+) -> Result<CreatorLedgerResp, String> {
+    let settings = state.db.get_settings().map_err(|e| e.to_string())?;
+    let dl_dir = PathBuf::from(settings.download_dir);
+    let state_clone = state.inner().clone();
+    let (folder_name, entries) = tokio::task::spawn_blocking(move || {
+        douyin_core::creator_ledger::get_creator_ledger_entries(
+            &dl_dir,
+            &state_clone.db,
+            creator_id,
+            sync,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    Ok(CreatorLedgerResp {
+        folder_name,
+        ledger_file_name: douyin_core::creator_ledger::LEDGER_FILE_NAME.to_string(),
+        entries,
+    })
+}
+
+/// 一键同步/生成全部博主文件夹下的 `已下载记录.csv`
+#[tauri::command]
+pub async fn sync_all_creator_ledgers(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<CreatorLedgerSyncResult, String> {
+    let settings = state.db.get_settings().map_err(|e| e.to_string())?;
+    let dl_dir = PathBuf::from(settings.download_dir);
+    let state_clone = state.inner().clone();
+    let res = tokio::task::spawn_blocking(move || {
+        douyin_core::creator_ledger::sync_all_creators_ledgers(&dl_dir, &state_clone.db)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    state.db.add_log(
+        "info",
+        &format!(
+            "已同步全部博主已下载记录表：更新 {} 个目录，共记录 {} 条作品（新增补录 {} 条）",
+            res.synced_folders, res.total_entries, res.added_entries
+        ),
+    );
+    let _ = app.emit("creators-updated", ());
+    Ok(res)
+}
+
+/// 从单个博主的 `已下载记录.csv` 移出一条记录
+#[tauri::command]
+pub async fn remove_creator_ledger_entry(
+    state: State<'_, Arc<AppState>>,
+    creator_id: i64,
+    aweme_id: String,
+    normalized_title: String,
+) -> Result<usize, String> {
+    let settings = state.db.get_settings().map_err(|e| e.to_string())?;
+    let dl_dir = PathBuf::from(settings.download_dir);
+    let state_clone = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        douyin_core::creator_ledger::remove_creator_ledger_entry(
+            &dl_dir,
+            &state_clone.db,
+            creator_id,
+            &aweme_id,
+            &normalized_title,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 /// 手动启动后台重复检测任务（复用统一进度条与停止控制）

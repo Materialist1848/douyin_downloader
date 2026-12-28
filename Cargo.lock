@@ -964,7 +964,7 @@ dependencies = [
 
 [[package]]
 name = "douyin-core"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -980,7 +980,7 @@ dependencies = [
 
 [[package]]
 name = "douyin-server"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -999,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "douyin_downloader"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "chrono",

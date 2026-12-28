@@ -743,7 +743,16 @@ impl Database {
                             continue;
                         }
                         if let Some(fname) = path.file_name() {
-                            let dest = resolve_move_conflict(&target_dir, &fname.to_string_lossy());
+                            let fname_str = fname.to_string_lossy();
+                            if fname_str == crate::creator_ledger::LEDGER_FILE_NAME {
+                                let _ = crate::creator_ledger::merge_ledger_into_dir(
+                                    &path,
+                                    &target_dir,
+                                );
+                                let _ = fs::remove_file(&path);
+                                continue;
+                            }
+                            let dest = resolve_move_conflict(&target_dir, &fname_str);
                             if move_file_safely(&path, &dest).is_ok() {
                                 moved_files += 1;
                             }
@@ -1424,6 +1433,92 @@ impl Database {
             }
         }
         Ok(updated)
+    }
+
+    /// 按 ID 查询单个博主信息
+    pub fn get_creator_by_id(&self, creator_id: i64) -> Result<Option<Creator>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("数据库锁异常"))?;
+        let row = conn
+            .query_row(
+                "SELECT id, display_name, folder_name, enabled, note, created_at, updated_at
+                 FROM creators WHERE id = ?1",
+                params![creator_id],
+                |r| {
+                    Ok(Creator {
+                        id: r.get(0)?,
+                        display_name: r.get(1)?,
+                        folder_name: r.get(2)?,
+                        enabled: r.get::<_, i64>(3)? != 0,
+                        note: r.get(4)?,
+                        created_at: r.get(5)?,
+                        updated_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// 列出数据库中全部博主记录（用于批量刷新每博主文件夹的已下载表）
+    pub fn list_all_creators(&self) -> Result<Vec<Creator>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("数据库锁异常"))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, display_name, folder_name, enabled, note, created_at, updated_at
+             FROM creators ORDER BY display_name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Creator {
+                id: r.get(0)?,
+                display_name: r.get(1)?,
+                folder_name: r.get(2)?,
+                enabled: r.get::<_, i64>(3)? != 0,
+                note: r.get(4)?,
+                created_at: r.get(5)?,
+                updated_at: r.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    /// 获取指定博主名下全部已完成下载的作品记录
+    pub fn list_completed_works_for_creator(&self, creator_id: i64) -> Result<Vec<WorkRecord>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("数据库锁异常"))?;
+        let mut stmt = conn.prepare(
+            "SELECT aweme_id, account_sec_uid, creator_id, title, create_time, media_type, is_top,
+                    media_urls_json, saved_files_json, status, error_message, updated_at
+             FROM works
+             WHERE creator_id = ?1 AND status = 'completed'
+             ORDER BY create_time DESC, aweme_id DESC",
+        )?;
+        let rows = stmt.query_map(params![creator_id], |row| {
+            let media_type_str: String = row.get(5)?;
+            let media_urls_json: String = row.get(7)?;
+            let saved_files_json: String = row.get(8)?;
+            let status_str: String = row.get(9)?;
+            Ok(WorkRecord {
+                aweme_id: row.get(0)?,
+                account_sec_uid: row.get(1)?,
+                creator_id: row.get(2)?,
+                title: row.get(3)?,
+                create_time: row.get(4)?,
+                media_type: MediaType::from_str(&media_type_str),
+                is_top: row.get::<_, i64>(6)? != 0,
+                media_urls: serde_json::from_str(&media_urls_json).unwrap_or_default(),
+                saved_files: serde_json::from_str(&saved_files_json).unwrap_or_default(),
+                status: WorkStatus::from_str(&status_str),
+                error_message: row.get(10)?,
+                updated_at: row.get(11)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 }
 

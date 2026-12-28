@@ -1,6 +1,6 @@
 [package]
 name = "douyin_downloader"
-version = "0.2.4"
+version = "0.2.5"
 description = "抖音关注自动下载器 - 支持大小号合并归档、灵活定时巡检与配置同步"
 authors = ["douyin_downloader"]
 edition = "2021"

@@ -1,7 +1,11 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { api } from "../api/tauri";
-import type { CreatorWithAccounts, RuntimeInfo } from "../types";
+import type {
+  CreatorLedgerEntry,
+  CreatorWithAccounts,
+  RuntimeInfo,
+} from "../types";
 
 const props = defineProps<{
   runtime: RuntimeInfo;
@@ -31,6 +35,96 @@ const addLabel = ref("小号");
 // 重命名弹窗状态
 const editingCreator = ref<CreatorWithAccounts | null>(null);
 const editDisplayName = ref("");
+
+// 博主「已下载记录表（已下载记录.csv）」弹窗状态
+const syncingAllLedgers = ref(false);
+const ledgerCreator = ref<CreatorWithAccounts | null>(null);
+const ledgerFileName = ref("已下载记录.csv");
+const ledgerEntries = ref<CreatorLedgerEntry[]>([]);
+const ledgerLoading = ref(false);
+const ledgerKeyword = ref("");
+const ledgerPage = ref(1);
+const LEDGER_PAGE_SIZE = 80;
+
+const filteredLedgerEntries = computed(() => {
+  const q = ledgerKeyword.value.trim().toLowerCase();
+  if (!q) return ledgerEntries.value;
+  return ledgerEntries.value.filter(
+    (e) =>
+      e.title.toLowerCase().includes(q) ||
+      e.publishDate.toLowerCase().includes(q) ||
+      e.awemeId.toLowerCase().includes(q) ||
+      e.files.some((f) => f.toLowerCase().includes(q))
+  );
+});
+
+const ledgerTotalPages = computed(() =>
+  Math.max(1, Math.ceil(filteredLedgerEntries.value.length / LEDGER_PAGE_SIZE))
+);
+
+const pagedLedgerEntries = computed(() => {
+  const start = (ledgerPage.value - 1) * LEDGER_PAGE_SIZE;
+  return filteredLedgerEntries.value.slice(start, start + LEDGER_PAGE_SIZE);
+});
+
+async function handleSyncAllLedgers() {
+  if (syncingAllLedgers.value) return;
+  syncingAllLedgers.value = true;
+  try {
+    const res = await api.syncAllCreatorLedgers();
+    emit(
+      "toast",
+      `已同步 ${res.syncedFolders} 个博主目录的已下载记录表，共 ${res.totalEntries} 条（新增补录 ${res.addedEntries} 条）`
+    );
+    emit("refresh");
+  } catch (e) {
+    emit("toast", `同步记录表失败：${String(e)}`);
+  } finally {
+    syncingAllLedgers.value = false;
+  }
+}
+
+async function openCreatorLedger(item: CreatorWithAccounts, syncFromDisk = false) {
+  ledgerCreator.value = item;
+  ledgerLoading.value = true;
+  if (!syncFromDisk) {
+    ledgerKeyword.value = "";
+    ledgerPage.value = 1;
+  }
+  try {
+    const resp = await api.getCreatorLedger(item.creator.id, syncFromDisk);
+    ledgerFileName.value = resp.ledgerFileName || "已下载记录.csv";
+    ledgerEntries.value = resp.entries;
+    if (syncFromDisk) {
+      emit("toast", `已从磁盘补录更新「${item.creator.displayName}」的记录表（共 ${resp.entries.length} 条）`);
+    }
+  } catch (e) {
+    emit("toast", `读取已下载记录表失败：${String(e)}`);
+  } finally {
+    ledgerLoading.value = false;
+  }
+}
+
+async function handleRemoveLedgerEntry(entry: CreatorLedgerEntry) {
+  if (!ledgerCreator.value) return;
+  try {
+    await api.removeCreatorLedgerEntry(
+      ledgerCreator.value.creator.id,
+      entry.awemeId,
+      entry.normalizedTitle
+    );
+    ledgerEntries.value = ledgerEntries.value.filter(
+      (e) =>
+        !(
+          (entry.awemeId && e.awemeId === entry.awemeId) ||
+          (!entry.awemeId && e.normalizedTitle === entry.normalizedTitle)
+        )
+    );
+    emit("toast", `已将「${entry.title}」移出该博主已下载记录表`);
+  } catch (e) {
+    emit("toast", `移出记录失败：${String(e)}`);
+  }
+}
 
 const filteredCreators = computed(() => {
   const q = keyword.value.trim().toLowerCase();
@@ -200,6 +294,9 @@ async function handleSyncCreator(item: CreatorWithAccounts) {
           class="input search-input"
           placeholder="搜索博主名 / 文件夹 / sec_uid..."
         />
+        <button class="btn" :disabled="syncingAllLedgers" @click="handleSyncAllLedgers">
+          {{ syncingAllLedgers ? "正在同步记录表..." : "同步全部博主记录表" }}
+        </button>
         <button class="btn" @click="openAddModal(null)">+ 手动添加博主/小号</button>
         <button
           class="btn btn-primary"
@@ -289,6 +386,9 @@ async function handleSyncCreator(item: CreatorWithAccounts) {
         <div class="btn-group creator-card-actions">
           <button class="btn btn-sm btn-primary" @click="handleSyncCreator(item)">
             同步此博主
+          </button>
+          <button class="btn btn-sm" @click="openCreatorLedger(item, false)">
+            已下载表
           </button>
           <button
             v-if="runtime.mode === 'desktop'"
@@ -386,6 +486,91 @@ async function handleSyncCreator(item: CreatorWithAccounts) {
         <div class="btn-group" style="justify-content: flex-end;">
           <button class="btn" @click="editingCreator = null">取消</button>
           <button class="btn btn-primary" @click="confirmRename">保存</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 博主已下载记录表（已下载记录.csv）查看与管理弹窗 -->
+    <div
+      v-if="ledgerCreator"
+      class="modal-mask"
+      @click.self="ledgerCreator = null"
+    >
+      <div class="modal-box dedup-modal">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
+          <h3 class="card-title" style="margin: 0;">
+            {{ ledgerCreator.creator.displayName }} · {{ ledgerFileName }}（共 {{ ledgerEntries.length }} 条）
+          </h3>
+          <button
+            class="btn btn-sm"
+            :disabled="ledgerLoading"
+            @click="openCreatorLedger(ledgerCreator, true)"
+          >
+            {{ ledgerLoading ? "刷新中..." : "从磁盘刷新补录" }}
+          </button>
+        </div>
+
+        <p style="font-size: 12px; color: var(--text-muted); margin: 8px 0 10px;">
+          此表保存在该博主文件夹下的 <code>{{ ledgerFileName }}</code>（可直接用 Excel 打开）。
+          只要表中存在该标题，或文件夹内保留了原标题（即使你后续剪辑、转码、改名加后缀），下次同步都会视为同一视频并跳过下载。
+        </p>
+
+        <input
+          v-model="ledgerKeyword"
+          class="input"
+          style="width: 100%; margin-bottom: 10px;"
+          placeholder="搜索标题 / 发布日期 / 文件名..."
+          @input="ledgerPage = 1"
+        />
+
+        <div class="dedup-list">
+          <div v-if="ledgerLoading" style="text-align: center; padding: 24px; color: var(--text-muted);">
+            正在读取记录表...
+          </div>
+          <div
+            v-else-if="pagedLedgerEntries.length === 0"
+            style="text-align: center; padding: 24px; color: var(--text-muted);"
+          >
+            暂无记录
+          </div>
+          <div
+            v-for="(entry, idx) in pagedLedgerEntries"
+            :key="`${entry.awemeId}-${entry.normalizedTitle}-${idx}`"
+            class="dedup-group-card"
+            style="padding: 8px 10px;"
+          >
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
+              <div style="display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1;">
+                <span class="badge badge-blue">{{ entry.mediaType === "image_set" ? "图集" : "视频" }}</span>
+                <span v-if="entry.publishDate" class="badge">{{ entry.publishDate }}</span>
+                <strong style="font-size: 13px; word-break: break-word;">{{ entry.title }}</strong>
+              </div>
+              <button class="btn btn-sm btn-danger" @click="handleRemoveLedgerEntry(entry)">
+                移出表
+              </button>
+            </div>
+            <div
+              v-if="entry.files.length > 0"
+              style="font-size: 11px; color: var(--text-muted); margin-top: 4px; word-break: break-all;"
+            >
+              文件：{{ entry.files.join(" ; ") }}
+            </div>
+          </div>
+        </div>
+
+        <div
+          v-if="ledgerTotalPages > 1"
+          style="display: flex; justify-content: space-between; align-items: center; margin-top: 10px; font-size: 12px; color: var(--text-muted);"
+        >
+          <span>第 {{ ledgerPage }} / {{ ledgerTotalPages }} 页（筛选后共 {{ filteredLedgerEntries.length }} 条）</span>
+          <div class="btn-group">
+            <button class="btn btn-sm" :disabled="ledgerPage <= 1" @click="ledgerPage -= 1">上一页</button>
+            <button class="btn btn-sm" :disabled="ledgerPage >= ledgerTotalPages" @click="ledgerPage += 1">下一页</button>
+          </div>
+        </div>
+
+        <div class="btn-group" style="justify-content: flex-end; margin-top: 12px;">
+          <button class="btn btn-primary" @click="ledgerCreator = null">关闭</button>
         </div>
       </div>
     </div>

@@ -142,3 +142,25 @@ export interface DedupCleanResult {
   updatedDbWorks: number;
   errors: string[];
 }
+
+export interface CreatorLedgerEntry {
+  awemeId: string;
+  publishDate: string;
+  mediaType: "video" | "image_set" | string;
+  title: string;
+  normalizedTitle: string;
+  files: string[];
+  recordedAt: string;
+}
+
+export interface CreatorLedgerResp {
+  folderName: string;
+  ledgerFileName: string;
+  entries: CreatorLedgerEntry[];
+}
+
+export interface CreatorLedgerSyncResult {
+  syncedFolders: number;
+  totalEntries: number;
+  addedEntries: number;
+}

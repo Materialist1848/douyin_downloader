@@ -63,6 +63,9 @@ pub fn build_router(state: Arc<ServerState>, static_dir: PathBuf) -> Router {
         .route("/creators/manual", post(add_manual_account))
         .route("/creators/sync", post(sync_creator_now))
         .route("/creators/deactivate", post(deactivate_account))
+        .route("/creators/ledger", get(get_creator_ledger_api))
+        .route("/creators/ledger/sync", post(sync_all_creator_ledgers_api))
+        .route("/creators/ledger/remove", post(remove_creator_ledger_entry_api))
         .route("/sync/status", get(get_sync_status))
         .route("/sync/start", post(start_sync_now))
         .route("/sync/stop", post(stop_sync))
@@ -697,6 +700,95 @@ async fn deactivate_account(
     state.persist_config_backup();
     state.emit_event(ServerEvent::CreatorsUpdated);
     Ok(Json(()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreatorLedgerQuery {
+    creator_id: i64,
+    #[serde(default)]
+    sync: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreatorLedgerResp {
+    folder_name: String,
+    ledger_file_name: String,
+    entries: Vec<douyin_core::models::CreatorLedgerEntry>,
+}
+
+async fn get_creator_ledger_api(
+    State(state): State<Arc<ServerState>>,
+    Query(q): Query<CreatorLedgerQuery>,
+) -> ApiResult<CreatorLedgerResp> {
+    let dl_dir = state.download_dir.clone();
+    let db = state.db.clone();
+    let (folder_name, entries) = tokio::task::spawn_blocking(move || {
+        douyin_core::creator_ledger::get_creator_ledger_entries(&dl_dir, &db, q.creator_id, q.sync)
+    })
+    .await
+    .map_err(err_500)?
+    .map_err(err_500)?;
+
+    Ok(Json(CreatorLedgerResp {
+        folder_name,
+        ledger_file_name: douyin_core::creator_ledger::LEDGER_FILE_NAME.to_string(),
+        entries,
+    }))
+}
+
+async fn sync_all_creator_ledgers_api(
+    State(state): State<Arc<ServerState>>,
+) -> ApiResult<douyin_core::models::CreatorLedgerSyncResult> {
+    let dl_dir = state.download_dir.clone();
+    let db = state.db.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        douyin_core::creator_ledger::sync_all_creators_ledgers(&dl_dir, &db)
+    })
+    .await
+    .map_err(err_500)?
+    .map_err(err_500)?;
+    state.db.add_log(
+        "info",
+        &format!(
+            "已同步全部博主已下载记录表：更新 {} 个目录，共记录 {} 条作品（新增补录 {} 条）",
+            res.synced_folders, res.total_entries, res.added_entries
+        ),
+    );
+    state.emit_event(ServerEvent::CreatorsUpdated);
+    Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoveLedgerEntryReq {
+    creator_id: i64,
+    #[serde(default)]
+    aweme_id: String,
+    #[serde(default)]
+    normalized_title: String,
+}
+
+async fn remove_creator_ledger_entry_api(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<RemoveLedgerEntryReq>,
+) -> ApiResult<usize> {
+    let dl_dir = state.download_dir.clone();
+    let db = state.db.clone();
+    let removed = tokio::task::spawn_blocking(move || {
+        douyin_core::creator_ledger::remove_creator_ledger_entry(
+            &dl_dir,
+            &db,
+            req.creator_id,
+            &req.aweme_id,
+            &req.normalized_title,
+        )
+    })
+    .await
+    .map_err(err_500)?
+    .map_err(err_500)?;
+    Ok(Json(removed))
 }
 
 async fn get_sync_status(

@@ -3,6 +3,7 @@ use anyhow::Result;
 use chrono::{DateTime, Local};
 use douyin_core::api_script::has_login_cookie;
 use douyin_core::config_sync;
+use douyin_core::creator_ledger::CreatorLedger;
 use douyin_core::db::Database;
 use douyin_core::downloader::MediaDownloader;
 use douyin_core::models::{
@@ -1109,6 +1110,24 @@ async fn download_creator_works(
     download_threads: usize,
     download_delay_sec: u64,
 ) {
+    // 进入该博主下载前，加载并同步其文件夹下的 `已下载记录.csv` 与本地既有/剪辑文件名索引
+    let creator_ledger: Arc<Mutex<Option<CreatorLedger>>> = {
+        let loaded = state
+            .db
+            .get_creator_by_id(creator_id)
+            .ok()
+            .flatten()
+            .and_then(|cr| {
+                let works = state
+                    .db
+                    .list_completed_works_for_creator(creator_id)
+                    .unwrap_or_default();
+                let dir = download_root.join(&cr.folder_name);
+                CreatorLedger::load_and_sync(&dir, &works).ok()
+            });
+        Arc::new(Mutex::new(loaded))
+    };
+
     let worker_count = concurrent_downloads.clamp(1, 16);
     let worker_stats: Arc<Mutex<HashMap<usize, (String, f64, u64)>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -1120,6 +1139,7 @@ async fn download_creator_works(
         let root_clone = download_root.clone();
         let cookie_owned = cookie.to_string();
         let stats_ref = worker_stats.clone();
+        let ledger_ref = creator_ledger.clone();
 
         handles.push(tokio::spawn(async move {
             loop {
@@ -1136,6 +1156,34 @@ async fn download_creator_works(
                 let Some((work, creator)) = claimed else {
                     break;
                 };
+
+                // 下载前检查该博主记录表与本地文件：即使你修改剪辑了视频，只要保留了标题就视为同一视频直接跳过
+                let existing_hit = ledger_ref
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().and_then(|l| l.find_existing_match(&work)));
+                if existing_hit.is_some() {
+                    let _ = state_clone.db.update_work_status(
+                        &work.aweme_id,
+                        WorkStatus::Completed,
+                        None,
+                        None,
+                    );
+                    if let Ok(mut g) = ledger_ref.lock() {
+                        if let Some(ref mut l) = *g {
+                            let _ = l.record_work(&work, &[]);
+                        }
+                    }
+                    let (c_done, _, c_total) = state_clone
+                        .db
+                        .get_creator_work_counts(creator.id)
+                        .unwrap_or((0, 0, 0));
+                    state_clone.update_snapshot(|s| {
+                        s.current_creator_completed_works = c_done;
+                        s.current_creator_total_works = c_total;
+                    });
+                    continue;
+                }
 
                 let display_title = if work.title.trim().is_empty() {
                     "无标题".to_string()
@@ -1221,6 +1269,11 @@ async fn download_creator_works(
                             Some(&saved_files),
                             None,
                         );
+                        if let Ok(mut g) = ledger_ref.lock() {
+                            if let Some(ref mut l) = *g {
+                                let _ = l.record_work(&work, &saved_files);
+                            }
+                        }
                         let (c_done, _, c_total) = state_clone
                             .db
                             .get_creator_work_counts(creator.id)

@@ -3,6 +3,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   Account,
   AppSettings,
+  CreatorLedgerResp,
+  CreatorLedgerSyncResult,
   CreatorWithAccounts,
   DedupCleanResult,
   DedupScanReport,
@@ -242,6 +244,30 @@ export const api = {
       : httpJson<void>("/api/creators/deactivate", {
           method: "POST",
           body: JSON.stringify({ secUid }),
+        }),
+
+  getCreatorLedger: async (creatorId: number, sync = false): Promise<CreatorLedgerResp> =>
+    isDesktopRuntime()
+      ? invoke<CreatorLedgerResp>("get_creator_ledger", { creatorId, sync })
+      : httpJson<CreatorLedgerResp>(
+          `/api/creators/ledger?creatorId=${creatorId}&sync=${sync ? "true" : "false"}`
+        ),
+
+  syncAllCreatorLedgers: async (): Promise<CreatorLedgerSyncResult> =>
+    isDesktopRuntime()
+      ? invoke<CreatorLedgerSyncResult>("sync_all_creator_ledgers")
+      : httpJson<CreatorLedgerSyncResult>("/api/creators/ledger/sync", { method: "POST" }),
+
+  removeCreatorLedgerEntry: async (
+    creatorId: number,
+    awemeId: string,
+    normalizedTitle: string
+  ): Promise<number> =>
+    isDesktopRuntime()
+      ? invoke<number>("remove_creator_ledger_entry", { creatorId, awemeId, normalizedTitle })
+      : httpJson<number>("/api/creators/ledger/remove", {
+          method: "POST",
+          body: JSON.stringify({ creatorId, awemeId, normalizedTitle }),
         }),
 
   startSyncNow: async (): Promise<void> =>

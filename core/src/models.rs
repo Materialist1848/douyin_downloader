@@ -432,3 +432,26 @@ pub struct DedupCleanResult {
     pub updated_db_works: usize,
     pub errors: Vec<String>,
 }
+
+/// 单个博主文件夹下 `已下载记录.csv` 中的一条已下载作品记录
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatorLedgerEntry {
+    pub aweme_id: String,
+    pub publish_date: String,
+    /// `"video"` 或 `"image_set"`
+    pub media_type: String,
+    pub title: String,
+    pub normalized_title: String,
+    pub files: Vec<String>,
+    pub recorded_at: String,
+}
+
+/// 批量同步/重建全部博主文件夹 `已下载记录.csv` 的结果摘要
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatorLedgerSyncResult {
+    pub synced_folders: usize,
+    pub total_entries: usize,
+    pub added_entries: usize,
+}
