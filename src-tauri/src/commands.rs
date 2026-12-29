@@ -1,20 +1,20 @@
 use crate::douyin_bridge::{
     ensure_bridge_window, extract_bridge_cookie, has_login_cookie, inject_cookie_to_webview,
 };
-use crate::scheduler::{
-    handle_bridge_posts_page, spawn_creator_sync, spawn_dedup_scan, spawn_full_sync, AppState,
-};
+use crate::scheduler::{spawn_creator_sync, spawn_dedup_scan, spawn_full_sync, AppState};
 use chrono::Local;
 use douyin_core::api_script::resolve_sec_uid_from_input;
 use douyin_core::config_sync;
 use douyin_core::models::{
-    Account, AppSettings, BridgeFollowingItem, BridgePostItem, CreatorLedgerEntry,
-    CreatorLedgerSyncResult, CreatorWithAccounts, DedupCleanResult, DedupScanReport,
-    ImportBackupResult, LogEntry, LoginProfile, MergeResult, RuntimeInfo, SyncSnapshot,
+    Account, AppSettings, ConfigBackup, CreatorLedgerEntry, CreatorLedgerSyncResult,
+    CreatorWithAccounts, DedupCleanResult, DedupScanReport, ImportBackupResult, LogEntry,
+    LoginProfile, MergeResult, RuntimeInfo, SyncSnapshot,
 };
-use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+static LOGIN_POLL_GEN: AtomicU64 = AtomicU64::new(0);
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_opener::OpenerExt;
@@ -63,28 +63,47 @@ pub fn sync_login_state_from_cookies(
     Ok(profile)
 }
 
-/// 打开内置抖音 WebView2 扫码登录/查看窗口
+/// 打开内置抖音 WebView2 扫码登录/查看窗口（单实例轮询：已登录时打开不强行自动关窗，仅在从未登录变为已登录时自动收起）
 #[tauri::command]
 pub async fn open_douyin_login_window(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
+    let was_logged_in = state
+        .db
+        .get_login_profile()
+        .map(|p| p.logged_in)
+        .unwrap_or(false);
     ensure_bridge_window(&app, true).map_err(|e| e.to_string())?;
 
+    let my_gen = LOGIN_POLL_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let app_clone = app.clone();
     let state_clone = state.inner().clone();
     tauri::async_runtime::spawn(async move {
         for _ in 0..150 {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            if LOGIN_POLL_GEN.load(Ordering::SeqCst) != my_gen {
+                break;
+            }
+            // 若用户已手动关闭/隐藏窗口则退出轮询
+            let visible = app_clone
+                .get_webview_window(crate::douyin_bridge::BRIDGE_WINDOW_LABEL)
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            if !visible {
+                break;
+            }
             if let Ok(cookie) = extract_bridge_cookie(&app_clone) {
                 if has_login_cookie(&cookie) {
                     let _ = sync_login_state_from_cookies(&app_clone, &state_clone);
-                    if let Some(win) =
-                        app_clone.get_webview_window(crate::douyin_bridge::BRIDGE_WINDOW_LABEL)
-                    {
-                        let _ = win.hide();
+                    if !was_logged_in {
+                        if let Some(win) =
+                            app_clone.get_webview_window(crate::douyin_bridge::BRIDGE_WINDOW_LABEL)
+                        {
+                            let _ = win.hide();
+                        }
+                        break;
                     }
-                    break;
                 }
             }
         }
@@ -210,7 +229,7 @@ pub fn save_config_to_file(
         .map_err(|e| e.to_string())
 }
 
-/// 导入 config.json 备份（桌面端与 Docker 互通；若来源为 Linux `/download` 则自动保留当前 Windows 下载目录）
+/// 导入 config.json 备份（桌面端与 Docker 互通；若来源为 Linux/POSIX 路径如 `/download` 则自动保留当前 Windows 下载目录）
 #[tauri::command]
 pub async fn import_config_json(
     app: AppHandle,
@@ -222,7 +241,14 @@ pub async fn import_config_json(
         .get_settings()
         .map(|s| s.download_dir)
         .unwrap_or_default();
-    let preserve = if json_content.contains("\"/download\"") && !current_dl.is_empty() {
+    let should_preserve = serde_json::from_str::<ConfigBackup>(&json_content)
+        .ok()
+        .map(|b| {
+            let dl = b.settings.download_dir.trim();
+            dl.is_empty() || (dl.starts_with('/') && !dl.starts_with("//"))
+        })
+        .unwrap_or(false);
+    let preserve = if should_preserve && !current_dl.is_empty() {
         Some(current_dl.as_str())
     } else {
         None
@@ -262,15 +288,30 @@ pub fn open_download_folder(
     subfolder: Option<String>,
 ) -> Result<(), String> {
     let settings = state.db.get_settings().map_err(|e| e.to_string())?;
-    let mut path = PathBuf::from(settings.download_dir);
+    let root = PathBuf::from(&settings.download_dir);
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let mut path = root.clone();
     if let Some(sub) = subfolder {
-        if !sub.trim().is_empty() {
-            path = path.join(sub);
+        let trimmed = sub.trim();
+        if !trimmed.is_empty() {
+            let sub_path = Path::new(trimmed);
+            let mut comps = sub_path.components();
+            match (comps.next(), comps.next()) {
+                (Some(Component::Normal(_)), None) => {
+                    path = root.join(sub_path);
+                }
+                _ => return Err("非法的子目录名称，已拒绝打开".to_string()),
+            }
         }
     }
     std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+    let canon_root = std::fs::canonicalize(&root).map_err(|e| e.to_string())?;
+    let canon_target = std::fs::canonicalize(&path).map_err(|e| e.to_string())?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err("目标目录超出下载根目录范围，已拒绝打开".to_string());
+    }
     app.opener()
-        .open_path(path.to_string_lossy().to_string(), None::<&str>)
+        .open_path(canon_target.to_string_lossy().to_string(), None::<&str>)
         .map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -484,117 +525,6 @@ pub fn get_logs(state: State<'_, Arc<AppState>>, limit: Option<i64>) -> Result<V
         .db
         .get_logs(limit.unwrap_or(100))
         .map_err(|e| e.to_string())
-}
-
-// ================= 备用桥接上报命令 =================
-
-#[tauri::command]
-pub fn bridge_log(
-    state: State<'_, Arc<AppState>>,
-    level: String,
-    message: String,
-) -> Result<(), String> {
-    state.db.add_log(&level, &message);
-    Ok(())
-}
-
-#[tauri::command]
-pub fn bridge_report_self(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    uid: String,
-    sec_uid: String,
-    nickname: String,
-    avatar_url: String,
-) -> Result<(), String> {
-    let cookie = extract_bridge_cookie(&app).unwrap_or_default();
-    if !cookie.is_empty() {
-        let _ = state.db.save_cookie(&cookie);
-    }
-    let profile = LoginProfile {
-        logged_in: true,
-        uid,
-        sec_uid,
-        nickname: nickname.clone(),
-        avatar_url,
-        cookie_updated_at: Some(Local::now().format("%Y-%m-%d %H:%M:%S").to_string()),
-    };
-    state
-        .db
-        .save_login_profile(&profile)
-        .map_err(|e| e.to_string())?;
-    state.persist_config_backup();
-    state
-        .db
-        .add_log("info", &format!("已检测到抖音登录账号：{}", nickname));
-    let _ = app.emit("login-updated", profile);
-    Ok(())
-}
-
-#[tauri::command]
-pub fn bridge_report_followings_page(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    items: Vec<BridgeFollowingItem>,
-    has_more: bool,
-) -> Result<(), String> {
-    let total_so_far = if let Ok(mut sess) = state.bridge_session.lock() {
-        if sess.collecting_followings {
-            sess.followings_buffer.extend(items);
-            if !has_more {
-                sess.followings_done = true;
-            }
-        }
-        sess.followings_buffer.len()
-    } else {
-        0
-    };
-    state.update_snapshot(&app, |s| {
-        s.message = format!("正在同步关注列表，已捕获 {} 位关注者...", total_so_far);
-    });
-    if !has_more {
-        state.bridge_notify.notify_waiters();
-    }
-    Ok(())
-}
-
-#[tauri::command]
-pub fn bridge_report_followings_done(state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    if let Ok(mut sess) = state.bridge_session.lock() {
-        sess.followings_done = true;
-    }
-    state.bridge_notify.notify_waiters();
-    Ok(())
-}
-
-#[tauri::command]
-pub fn bridge_report_posts_page(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    posts: Vec<BridgePostItem>,
-    has_more: bool,
-) -> Result<bool, String> {
-    let should_stop = handle_bridge_posts_page(&app, state.inner(), None, &posts, has_more);
-    Ok(should_stop)
-}
-
-#[tauri::command]
-pub fn bridge_report_posts_done(state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    if let Ok(mut sess) = state.bridge_session.lock() {
-        sess.posts_done = true;
-    }
-    state.bridge_notify.notify_waiters();
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn bridge_report_captcha(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    reason: String,
-) -> Result<(), String> {
-    state.trigger_captcha_pause(&app, &reason);
-    Ok(())
 }
 
 #[derive(serde::Serialize)]

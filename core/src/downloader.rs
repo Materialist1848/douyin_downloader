@@ -3,7 +3,6 @@ use crate::naming::{
     build_work_stem, infer_image_ext, release_reserved_path, reserve_unique_file_path,
 };
 use anyhow::{anyhow, Context, Result};
-use futures_util::future::try_join_all;
 use futures_util::StreamExt;
 use reqwest::header::{CONTENT_RANGE, COOKIE, RANGE, REFERER, USER_AGENT};
 use std::path::{Path, PathBuf};
@@ -42,7 +41,7 @@ impl MediaDownloader {
     pub fn new() -> Result<Self> {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(600))
+            .read_timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()
             .context("初始化 HTTP 下载客户端失败")?;
@@ -94,7 +93,12 @@ impl MediaDownloader {
                 )
                 .await?;
 
-                let _ = crate::media_time::apply_publish_time(&final_path, work.create_time);
+                let path_for_meta = final_path.clone();
+                let ts = work.create_time;
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = crate::media_time::apply_publish_time(&path_for_meta, ts);
+                })
+                .await;
                 let rel = final_path
                     .strip_prefix(download_root)
                     .unwrap_or(&final_path)
@@ -124,11 +128,23 @@ impl MediaDownloader {
                         }
                     }));
 
-                    // 静态图片体积小，直接走单连接下载
-                    self.download_single_stream(url, &final_path, cookie, cancel_flag.clone(), sub_cb)
-                        .await?;
+                    // 静态图片同样走 3 次自动重试，避免图集中途瞬断导致整套失败或产生重复编号
+                    self.download_file_smart(
+                        url,
+                        &final_path,
+                        cookie,
+                        1,
+                        cancel_flag.clone(),
+                        sub_cb,
+                    )
+                    .await?;
 
-                    let _ = crate::media_time::apply_publish_time(&final_path, work.create_time);
+                    let path_for_meta = final_path.clone();
+                    let ts = work.create_time;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = crate::media_time::apply_publish_time(&path_for_meta, ts);
+                    })
+                    .await;
                     let rel = final_path
                         .strip_prefix(download_root)
                         .unwrap_or(&final_path)
@@ -286,6 +302,8 @@ impl MediaDownloader {
         let downloaded_total = Arc::new(AtomicU64::new(0));
         let window_bytes = Arc::new(AtomicU64::new(0));
         let last_tick = Arc::new(Mutex::new(Instant::now()));
+        // 局部中止标记：任一分块失败立即通知其他分块退出，避免继续浪费带宽或占用文件句柄
+        let part_abort = Arc::new(AtomicBool::new(false));
 
         let mut tasks = Vec::with_capacity(actual_threads as usize);
         for i in 0..actual_threads {
@@ -300,87 +318,131 @@ impl MediaDownloader {
             let cookie_owned = cookie.to_string();
             let file_ref = shared_file.clone();
             let cancel_ref = cancel_flag.clone();
+            let abort_ref = part_abort.clone();
             let dl_ref = downloaded_total.clone();
             let win_ref = window_bytes.clone();
             let tick_ref = last_tick.clone();
             let cb_ref = progress_cb.clone();
 
             tasks.push(tokio::spawn(async move {
-                let mut req = client
-                    .get(&url_owned)
-                    .header(USER_AGENT, DEFAULT_UA)
-                    .header(REFERER, "https://www.douyin.com/")
-                    .header(RANGE, format!("bytes={}-{}", start, end));
-                if !cookie_owned.trim().is_empty() {
-                    req = req.header(COOKIE, &cookie_owned);
-                }
-
-                let resp = req.send().await.context("发起分块下载请求失败")?;
-                if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-                    return Err(anyhow!("分块请求未返回 206，状态码: {}", resp.status()));
-                }
-
-                let mut offset = start;
-                let mut stream = resp.bytes_stream();
-
-                while let Some(chunk_res) = stream.next().await {
-                    if cancel_ref.load(Ordering::Relaxed) {
-                        return Err(anyhow!("下载已手动停止"));
+                let run_part = async {
+                    if cancel_ref.load(Ordering::Relaxed) || abort_ref.load(Ordering::Relaxed) {
+                        return Err(anyhow!("下载已中止"));
                     }
-                    let chunk = chunk_res.context("读取分块数据流失败")?;
-                    if chunk.is_empty() {
-                        continue;
+                    let mut req = client
+                        .get(&url_owned)
+                        .header(USER_AGENT, DEFAULT_UA)
+                        .header(REFERER, "https://www.douyin.com/")
+                        .header(RANGE, format!("bytes={}-{}", start, end));
+                    if !cookie_owned.trim().is_empty() {
+                        req = req.header(COOKIE, &cookie_owned);
                     }
 
-                    write_at_offset(&file_ref, &chunk, offset)?;
-                    let n = chunk.len() as u64;
-                    offset += n;
+                    let resp = req.send().await.context("发起分块下载请求失败")?;
+                    if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                        return Err(anyhow!("分块请求未返回 206，状态码: {}", resp.status()));
+                    }
 
-                    let cur_total = dl_ref.fetch_add(n, Ordering::Relaxed) + n;
-                    win_ref.fetch_add(n, Ordering::Relaxed);
+                    let mut offset = start;
+                    let expected_end = end + 1;
+                    let mut stream = resp.bytes_stream();
 
-                    let should_emit = if let Ok(mut guard) = tick_ref.try_lock() {
-                        let elapsed = guard.elapsed();
-                        if elapsed >= Duration::from_millis(250) {
-                            let bytes = win_ref.swap(0, Ordering::Relaxed);
-                            let speed_bps = ((bytes as f64) / elapsed.as_secs_f64()) as u64;
-                            *guard = Instant::now();
-                            Some(speed_bps)
+                    while let Some(chunk_res) = stream.next().await {
+                        if cancel_ref.load(Ordering::Relaxed) || abort_ref.load(Ordering::Relaxed) {
+                            return Err(anyhow!("下载已中止"));
+                        }
+                        let chunk = chunk_res.context("读取分块数据流失败")?;
+                        if chunk.is_empty() {
+                            continue;
+                        }
+
+                        let n = chunk.len() as u64;
+                        if offset.saturating_add(n) > expected_end {
+                            return Err(anyhow!("分块数据越界（超出预期 Range 上限）"));
+                        }
+
+                        write_at_offset(&file_ref, &chunk, offset)?;
+                        offset += n;
+
+                        let cur_total = dl_ref.fetch_add(n, Ordering::Relaxed) + n;
+                        win_ref.fetch_add(n, Ordering::Relaxed);
+
+                        let should_emit = if let Ok(mut guard) = tick_ref.try_lock() {
+                            let elapsed = guard.elapsed();
+                            if elapsed >= Duration::from_millis(250) {
+                                let bytes = win_ref.swap(0, Ordering::Relaxed);
+                                let speed_bps = ((bytes as f64) / elapsed.as_secs_f64()) as u64;
+                                *guard = Instant::now();
+                                Some(speed_bps)
+                            } else {
+                                None
+                            }
                         } else {
                             None
-                        }
-                    } else {
-                        None
-                    };
+                        };
 
-                    if let Some(speed_bps) = should_emit {
-                        let percent = ((cur_total as f64) / (total_size as f64) * 100.0).min(100.0);
-                        if let Ok(mut cb) = cb_ref.lock() {
-                            cb(DownloadProgress { percent, speed_bps });
+                        if let Some(speed_bps) = should_emit {
+                            let percent =
+                                ((cur_total as f64) / (total_size as f64) * 100.0).min(100.0);
+                            if let Ok(mut cb) = cb_ref.lock() {
+                                cb(DownloadProgress { percent, speed_bps });
+                            }
                         }
                     }
-                }
 
-                Ok::<(), anyhow::Error>(())
+                    if offset != expected_end {
+                        return Err(anyhow!(
+                            "分块传输不完整：预期结束偏移 {}，实际 {}",
+                            expected_end,
+                            offset
+                        ));
+                    }
+
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await;
+
+                if run_part.is_err() {
+                    abort_ref.store(true, Ordering::Relaxed);
+                }
+                run_part
             }));
         }
 
-        let join_res = try_join_all(tasks).await;
-        drop(shared_file);
-
-        match join_res {
-            Ok(inner_results) => {
-                for r in inner_results {
-                    if let Err(e) = r {
-                        let _ = fs::remove_file(&tmp_path).await;
-                        return Err(e);
+        // 等待全部子任务结束并释放全部 Arc<File> 句柄后再判断结果与清理临时文件
+        let mut first_err: Option<anyhow::Error> = None;
+        for h in tasks {
+            match h.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    part_abort.store(true, Ordering::Relaxed);
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(join_err) => {
+                    part_abort.store(true, Ordering::Relaxed);
+                    if first_err.is_none() {
+                        first_err = Some(anyhow!("分块下载协程异常: {}", join_err));
                     }
                 }
             }
-            Err(join_err) => {
-                let _ = fs::remove_file(&tmp_path).await;
-                return Err(anyhow!("分块下载协程异常: {}", join_err));
-            }
+        }
+        drop(shared_file);
+
+        if let Some(e) = first_err {
+            let _ = fs::remove_file(&tmp_path).await;
+            return Err(e);
+        }
+
+        let final_downloaded = downloaded_total.load(Ordering::Relaxed);
+        if final_downloaded != total_size {
+            let _ = fs::remove_file(&tmp_path).await;
+            return Err(anyhow!(
+                "多线程下载总字节不完整：预期 {}，实际 {}",
+                total_size,
+                final_downloaded
+            ));
         }
 
         fs::rename(&tmp_path, final_path)
@@ -453,6 +515,24 @@ impl MediaDownloader {
             }
             (retry_resp, 0u64)
         } else if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            // 校验 206 响应的 Content-Range 起始偏移与本地断点一致，防止错位拼接坏文件
+            let range_start = resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("bytes "))
+                .and_then(|s| s.split('-').next())
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            if let Some(rs) = range_start {
+                if rs != existing_len {
+                    let _ = fs::remove_file(&tmp_path).await;
+                    return Err(anyhow!(
+                        "断点续传偏移不匹配（本地 {}，服务端返回 {}），已清理断点等待重试",
+                        existing_len,
+                        rs
+                    ));
+                }
+            }
             (resp, existing_len)
         } else if status.is_success() {
             (resp, 0u64)
@@ -519,6 +599,14 @@ impl MediaDownloader {
 
         file.flush().await.context("刷新文件缓冲区失败")?;
         drop(file);
+
+        if total_size > 0 && downloaded < total_size {
+            return Err(anyhow!(
+                "下载流提前截断（已收 {} / 预期 {} 字节），已保留 .tmp 断点等待重试",
+                downloaded,
+                total_size
+            ));
+        }
 
         fs::rename(&tmp_path, final_path)
             .await

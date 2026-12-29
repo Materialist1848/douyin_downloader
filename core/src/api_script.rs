@@ -157,15 +157,16 @@ pub const API_WORKER_SCRIPT: &str = r##"
     return profile;
   }
 
-  // 纯后台 API 分页拉取完整关注列表
+  // 纯后台 API 分页拉取完整关注列表（采用递增 reqId 取代死布尔锁，避免旧 XHR 挂起卡死新一轮同步）
   window.__dyApiFetchFollowings = async function () {
-    if (window.__DY_FOLLOWINGS_RUNNING__) return;
-    window.__DY_FOLLOWINGS_RUNNING__ = true;
+    const myFollowReqId = (window.__DY_FOLLOW_REQ_SEQ__ || 0) + 1;
+    window.__DY_FOLLOW_REQ_SEQ__ = myFollowReqId;
     window.__DY_SILENT_MODE__ = true;
     window.__DY_ABORT_ALL__ = false;
 
     try {
       const me = await fetchSelfProfile();
+      if (window.__DY_FOLLOW_REQ_SEQ__ !== myFollowReqId) return;
       bridgeLog(
         "info",
         "已识别账号「" + me.nickname + "」（主页显示关注数: " + me.followingCount + "），开始后台拉取关注列表..."
@@ -179,7 +180,12 @@ pub const API_WORKER_SCRIPT: &str = r##"
       let hasMore = true;
       let pageGuard = 0;
 
-      while (hasMore && !window.__DY_ABORT_ALL__ && pageGuard < 200) {
+      while (
+        hasMore &&
+        !window.__DY_ABORT_ALL__ &&
+        window.__DY_FOLLOW_REQ_SEQ__ === myFollowReqId &&
+        pageGuard < 200
+      ) {
         pageGuard++;
         const qs =
           "device_platform=webapp&aid=6383&channel=channel_pc_web" +
@@ -194,6 +200,7 @@ pub const API_WORKER_SCRIPT: &str = r##"
           "&update_version_code=170400&pc_client_type=1&version_code=290100&version_name=29.1.0&cookie_enabled=true&platform=PC&downlink=10";
 
         const data = await dyGetJson("/aweme/v1/web/user/following/list/?" + qs);
+        if (window.__DY_FOLLOW_REQ_SEQ__ !== myFollowReqId) return;
         if (data && data.status_code && data.status_code !== 0) {
           throw new Error("关注列表接口返回错误码: " + data.status_code + " " + (data.status_msg || ""));
         }
@@ -248,17 +255,22 @@ pub const API_WORKER_SCRIPT: &str = r##"
         await sleep(400 + Math.floor(Math.random() * 350));
       }
     } catch (err) {
-      bridgeLog("error", "后台拉取关注列表异常: " + String(err));
+      if (window.__DY_FOLLOW_REQ_SEQ__ === myFollowReqId) {
+        bridgeLog("error", "后台拉取关注列表异常: " + String(err));
+      }
     } finally {
-      window.__DY_FOLLOWINGS_RUNNING__ = false;
-      postToRust("followings_done", {});
+      if (window.__DY_FOLLOW_REQ_SEQ__ === myFollowReqId) {
+        postToRust("followings_done", {});
+      }
     }
   };
 
-  // 纯后台 API 分页拉取指定博主的作品列表（每次调用绑定独立 reqId，杜绝大小号串台）
+  // 纯后台 API 分页拉取指定博主的作品列表（每次调用绑定独立 reqId 并重置中断标志，防止点停止后单博主同步永久跳过）
   window.__dyApiFetchUserPosts = async function (targetSecUid, reqId) {
     const myReqId = Number(reqId || Date.now());
     window.__DY_ACTIVE_POST_REQ_ID__ = myReqId;
+    window.__DY_ABORT_ALL__ = false;
+    window.__DY_ABORT_REQ_ID__ = null;
     window.__DY_SILENT_MODE__ = true;
 
     let pagesFetched = 0;
@@ -364,6 +376,43 @@ pub fn has_login_cookie(cookie: &str) -> bool {
     })
 }
 
+/// 校验短链/重定向目标是否属于抖音官方域名白名单（防止任意 URL SSRF）
+fn is_allowed_douyin_url(url: &reqwest::Url) -> bool {
+    if !matches!(url.scheme(), "https" | "http") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let h = host.to_ascii_lowercase();
+    h == "douyin.com"
+        || h.ends_with(".douyin.com")
+        || h == "iesdouyin.com"
+        || h.ends_with(".iesdouyin.com")
+}
+
+fn shared_resolve_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            let policy = reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    attempt.stop()
+                } else if !is_allowed_douyin_url(attempt.url()) {
+                    attempt.error("已拦截非抖音域名重定向")
+                } else {
+                    attempt.follow()
+                }
+            });
+            reqwest::Client::builder()
+                .redirect(policy)
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
 /// 解析输入的主页链接、手机分享短链文案或纯 sec_uid
 pub async fn resolve_sec_uid_from_input(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
@@ -376,15 +425,16 @@ pub async fn resolve_sec_uid_from_input(raw: &str) -> Result<String, String> {
             .chars()
             .take_while(|c| !c.is_whitespace() && *c != '”' && *c != '"' && *c != '】')
             .collect();
-        if let Ok(client) = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(5))
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-        {
-            if let Ok(resp) = client.get(&url_candidate).send().await {
-                let final_url = resp.url().as_str();
-                if let Some(id) = try_extract_user_path_sec_uid(final_url) {
-                    return Ok(id);
+        if let Ok(parsed) = reqwest::Url::parse(&url_candidate) {
+            if !is_allowed_douyin_url(&parsed) {
+                return Err("仅支持解析抖音官方域名（douyin.com / iesdouyin.com）链接".to_string());
+            }
+            if let Some(client) = shared_resolve_client() {
+                if let Ok(resp) = client.get(parsed).send().await {
+                    let final_url = resp.url().as_str();
+                    if let Some(id) = try_extract_user_path_sec_uid(final_url) {
+                        return Ok(id);
+                    }
                 }
             }
         }

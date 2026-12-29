@@ -19,7 +19,16 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{broadcast, Notify};
+use tokio::sync::{broadcast, mpsc, Notify};
+
+/// RAII 任务锁守卫：无论同步/检测任务正常完成、提前报错还是 panic，都 100% 释放 `is_running` 防止永久卡死
+struct RunningGuard(Arc<AtomicBool>);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
 
 /// SSE 推送给 WebUI 的事件信封
 #[derive(Debug, Clone, Serialize)]
@@ -109,21 +118,29 @@ impl ServerState {
         let config_file_path = config_dir.join("config.json");
         let (events_tx, _) = broadcast::channel(128);
 
-        // 先构造延迟绑定的弱引用槽，供 CDP 回调派发到 ServerState
+        // 使用单消费者 FIFO 通道严格保序处理桥接消息，彻底杜绝末页 `posts_page` 与 `posts_done` 并发抢跑丢页
+        let (bridge_tx, mut bridge_rx) = mpsc::unbounded_channel::<String>();
         let state_slot: Arc<Mutex<Option<std::sync::Weak<ServerState>>>> =
             Arc::new(Mutex::new(None));
-        let slot_for_cb = state_slot.clone();
+        let slot_for_consumer = state_slot.clone();
+
+        tokio::spawn(async move {
+            while let Some(raw_json) = bridge_rx.recv().await {
+                let maybe_state = slot_for_consumer
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .and_then(|w| w.upgrade());
+                if let Some(state) = maybe_state {
+                    state.handle_bridge_message(raw_json).await;
+                }
+            }
+        });
 
         let cdp = Arc::new(CdpBridge::new(
             &config_dir,
             Arc::new(move |raw_json: String| {
-                if let Some(weak) = slot_for_cb.lock().ok().and_then(|g| g.clone()) {
-                    if let Some(state) = weak.upgrade() {
-                        tokio::spawn(async move {
-                            state.handle_bridge_message(raw_json).await;
-                        });
-                    }
-                }
+                let _ = bridge_tx.send(raw_json);
             }),
         ));
 
@@ -356,7 +373,7 @@ impl ServerState {
     }
 }
 
-/// 启动后台定时巡检调度器（支持每天定时 HH:MM 以及从 HH:MM 起每 1/2/3/4/6/12/24 小时）
+/// 启动后台定时巡检调度器（支持每天定时 HH:MM 以及从 HH:MM 起每 1/2/3/4/6/12/24 小时，并自动回收空闲 Chromium 降耗）
 pub fn start_background_scheduler(state: Arc<ServerState>) {
     state.refresh_next_schedule();
 
@@ -364,24 +381,40 @@ pub fn start_background_scheduler(state: Arc<ServerState>) {
         loop {
             tokio::time::sleep(Duration::from_secs(20)).await;
 
+            // 空闲超过 2 分钟且无实时扫码/验证连接时，优雅关闭 Headless Chromium 释放 CPU 与 600MB+ 内存
+            if !state.is_running.load(Ordering::SeqCst) {
+                let _ = state.cdp.shutdown_if_idle(120).await;
+            }
+
             let settings = match state.db.get_settings() {
                 Ok(s) => s,
                 Err(_) => continue,
             };
             if !settings.auto_sync_enabled {
-                state.update_snapshot(|s| {
-                    s.next_scheduled_at = None;
-                });
+                let had_next = state.get_snapshot().next_scheduled_at.is_some();
+                if had_next {
+                    if let Ok(mut g) = state.next_run_time.lock() {
+                        *g = None;
+                    }
+                    state.update_snapshot(|s| {
+                        s.next_scheduled_at = None;
+                    });
+                }
                 continue;
             }
 
-            let due = {
-                let guard = state.next_run_time.lock().ok();
-                match guard.and_then(|g| *g) {
-                    Some(t) => Local::now() >= t,
-                    None => false,
-                }
-            };
+            let next_opt = state.next_run_time.lock().ok().and_then(|g| *g);
+            if next_opt.is_none() {
+                state.refresh_next_schedule();
+            }
+
+            let due = state
+                .next_run_time
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .map(|t| Local::now() >= t)
+                .unwrap_or(false);
 
             if due && !state.is_running.load(Ordering::SeqCst) {
                 let profile = state.db.get_login_profile().unwrap_or_default();
@@ -413,6 +446,7 @@ pub fn spawn_creator_sync(state: Arc<ServerState>, creator_id: i64) {
     state.cancel_flag.store(false, Ordering::SeqCst);
 
     tokio::spawn(async move {
+        let _guard = RunningGuard(state.is_running.clone());
         let res = run_single_creator_pipeline(&state, creator_id).await;
         match res {
             Ok(()) => {
@@ -443,7 +477,6 @@ pub fn spawn_creator_sync(state: Arc<ServerState>, creator_id: i64) {
                 });
             }
         }
-        state.is_running.store(false, Ordering::SeqCst);
         state.emit_event(ServerEvent::CreatorsUpdated);
     });
 }
@@ -460,6 +493,7 @@ pub fn spawn_full_sync(state: Arc<ServerState>) {
     state.cancel_flag.store(false, Ordering::SeqCst);
 
     tokio::spawn(async move {
+        let _guard = RunningGuard(state.is_running.clone());
         let res = run_full_sync_pipeline(&state).await;
         let finished_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         state.refresh_next_schedule();
@@ -495,7 +529,6 @@ pub fn spawn_full_sync(state: Arc<ServerState>) {
             }
         }
 
-        state.is_running.store(false, Ordering::SeqCst);
         state.persist_config_backup();
         state.emit_event(ServerEvent::CreatorsUpdated);
     });
@@ -530,6 +563,7 @@ pub fn spawn_dedup_scan(state: Arc<ServerState>) -> bool {
     });
 
     tokio::spawn(async move {
+        let _guard = RunningGuard(state.is_running.clone());
         let dl_dir = state.download_dir.clone();
         let db = state.db.clone();
         let cancel_flag = state.cancel_flag.clone();
@@ -1039,6 +1073,9 @@ async fn scan_single_account(
         escaped_sec_uid, req_id
     );
     if let Err(e) = state.cdp.eval(&script).await {
+        if let Ok(mut sess) = state.bridge_session.lock() {
+            sess.active_post_account = None;
+        }
         state
             .db
             .add_log("error", &format!("请求博主 {} 作品列表失败: {}", account.nickname, e));
@@ -1157,12 +1194,12 @@ async fn download_creator_works(
                     break;
                 };
 
-                // 下载前检查该博主记录表与本地文件：即使你修改剪辑了视频，只要保留了标题就视为同一视频直接跳过
+                // 下载前原子检查该博主记录表与本地剪辑文件（同时占位防止并发 Worker 重复下载同标题视频）
                 let existing_hit = ledger_ref
                     .lock()
                     .ok()
-                    .and_then(|g| g.as_ref().and_then(|l| l.find_existing_match(&work)));
-                if existing_hit.is_some() {
+                    .and_then(|mut g| g.as_mut().and_then(|l| l.try_claim_or_match(&work)));
+                if let Some(reason) = existing_hit {
                     let _ = state_clone.db.update_work_status(
                         &work.aweme_id,
                         WorkStatus::Completed,
@@ -1174,6 +1211,10 @@ async fn download_creator_works(
                             let _ = l.record_work(&work, &[]);
                         }
                     }
+                    state_clone.db.add_log(
+                        "info",
+                        &format!("已按标题跳过重复下载 [{} / {}]: {}", creator.display_name, work.title.chars().take(28).collect::<String>(), reason),
+                    );
                     let (c_done, _, c_total) = state_clone
                         .db
                         .get_creator_work_counts(creator.id)
@@ -1289,6 +1330,11 @@ async fn download_creator_works(
                         });
                     }
                     Err(e) => {
+                        if let Ok(mut g) = ledger_ref.lock() {
+                            if let Some(ref mut l) = *g {
+                                l.release_in_flight(&work);
+                            }
+                        }
                         let err_str = e.to_string();
                         let new_status = if state_clone.cancel_flag.load(Ordering::SeqCst) {
                             WorkStatus::Pending

@@ -16,6 +16,28 @@ pub fn normalize_interval_hours(hours: u32) -> u32 {
         .unwrap_or(24)
 }
 
+/// 安全将本地 NaiveDateTime 转换为合法 DateTime<Local>（若恰逢夏令时春季空洞，自动顺延查找最近合法时刻）
+fn resolve_local_datetime(naive: chrono::NaiveDateTime) -> Option<DateTime<Local>> {
+    if let Some(dt) = Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .or_else(|| Local.from_local_datetime(&naive).latest())
+    {
+        return Some(dt);
+    }
+    for mins in [60i64, 120, 30, 90] {
+        let shifted = naive + Duration::minutes(mins);
+        if let Some(dt) = Local
+            .from_local_datetime(&shifted)
+            .earliest()
+            .or_else(|| Local.from_local_datetime(&shifted).latest())
+        {
+            return Some(dt);
+        }
+    }
+    None
+}
+
 /// 根据当前设置计算严格晚于 `now` 的下一次自动同步触发时刻：
 /// - `schedule_mode == "daily"`：每天在 `schedule_hour:schedule_minute` 定时执行一次
 /// - `schedule_mode == "interval"`：以每天 `schedule_hour:schedule_minute` 为起始锚点，每隔 `X` 小时执行一次（X ∈ {1,2,3,4,6,12,24}）
@@ -33,20 +55,14 @@ pub fn compute_next_scheduled_time(
 
     let today_date = now.date_naive();
     let today_naive = today_date.and_time(target_time);
-    let today_anchor = Local
-        .from_local_datetime(&today_naive)
-        .earliest()
-        .or_else(|| Local.from_local_datetime(&today_naive).latest())?;
+    let today_anchor = resolve_local_datetime(today_naive)?;
 
     if settings.schedule_mode == "daily" {
         if today_anchor > now {
             return Some(today_anchor);
         }
         let tomorrow_naive = (today_date + Duration::days(1)).and_time(target_time);
-        return Local
-            .from_local_datetime(&tomorrow_naive)
-            .earliest()
-            .or_else(|| Local.from_local_datetime(&tomorrow_naive).latest());
+        return resolve_local_datetime(tomorrow_naive);
     }
 
     // interval 模式：按固定步长（1,2,3,4,6,12,24 小时，均整除 24）以 today_anchor 为锚点向前后展开，取严格大于 now 的最近时刻

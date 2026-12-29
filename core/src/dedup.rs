@@ -569,9 +569,19 @@ pub fn execute_dedup_clean(
         }
 
         let target = download_root.join(rel);
-        if !target.exists() {
-            deleted_rel_set.insert(norm);
-            continue;
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    result
+                        .errors
+                        .push(format!("检测到符号链接，已拒绝删除: {}", norm));
+                    continue;
+                }
+            }
+            Err(_) => {
+                deleted_rel_set.insert(norm);
+                continue;
+            }
         }
 
         let canon_target = match fs::canonicalize(&target) {

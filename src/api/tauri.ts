@@ -36,20 +36,32 @@ async function httpJson<T>(url: string, init?: RequestInit): Promise<T> {
   return JSON.parse(txt) as T;
 }
 
-// Docker WebUI 模式共享一个 SSE EventSource 连接，避免多订阅重复建连
+// Docker WebUI 模式共享一个 SSE EventSource 连接，并在断线重连时通知上层补拉最新状态
 type EventCallback = (payload: unknown) => void;
 let sharedEventSource: EventSource | null = null;
+let sseOpenCount = 0;
 const sseListeners: Record<string, Set<EventCallback>> = {
   "sync-status": new Set(),
   "login-updated": new Set(),
   "creators-updated": new Set(),
   "dedup-finished": new Set(),
+  "sse-reconnected": new Set(),
 };
 
 function ensureSse() {
   if (sharedEventSource || isDesktopRuntime()) return;
   sharedEventSource = new EventSource("/api/events");
+  sharedEventSource.onopen = () => {
+    sseOpenCount += 1;
+    // 第 2 次及以后建立连接说明刚经历手机锁屏/切后台断线重连，触发上层自动补拉最新状态
+    if (sseOpenCount > 1) {
+      for (const cb of sseListeners["sse-reconnected"]) {
+        cb(undefined);
+      }
+    }
+  };
   for (const eventName of Object.keys(sseListeners)) {
+    if (eventName === "sse-reconnected") continue;
     sharedEventSource.addEventListener(eventName, (ev) => {
       const msg = ev as MessageEvent;
       let parsed: unknown = undefined;
@@ -343,6 +355,9 @@ export const api = {
     isDesktopRuntime()
       ? listen<DedupScanReport>("dedup-finished", (e) => cb(e.payload))
       : subscribeSse<DedupScanReport>("dedup-finished", cb),
+
+  onSseReconnected: async (cb: () => void): Promise<UnlistenFn> =>
+    isDesktopRuntime() ? () => {} : subscribeSse<void>("sse-reconnected", cb),
 };
 
 export function formatSpeed(bps: number): string {

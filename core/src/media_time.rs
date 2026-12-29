@@ -92,7 +92,13 @@ pub fn write_mp4_creation_time(path: &Path, unix_secs: i64) -> Result<usize> {
             (size32, 8u64)
         };
 
-        if box_size < header_len || pos + box_size > file_len {
+        if box_size < header_len {
+            break;
+        }
+        let Some(box_end) = pos.checked_add(box_size) else {
+            break;
+        };
+        if box_end > file_len {
             break;
         }
 
@@ -161,11 +167,17 @@ fn patch_moov_buffer(buf: &mut [u8], mp4_secs: u64) -> usize {
             (size32, 8usize)
         };
 
-        if box_size < hdr_len || cursor + box_size > buf.len() {
+        if box_size < hdr_len {
+            break;
+        }
+        let Some(box_end) = cursor.checked_add(box_size) else {
+            break;
+        };
+        if box_end > buf.len() {
             break;
         }
 
-        let payload = &mut buf[cursor + hdr_len..cursor + box_size];
+        let payload = &mut buf[cursor + hdr_len..box_end];
 
         match &box_type {
             b"trak" | b"mdia" => {
@@ -217,10 +229,10 @@ pub fn write_jpeg_exif_time(path: &Path, unix_secs: i64) -> Result<bool> {
     }
 
     // 检查是否已存在 APP1 Exif 段；若没有则直接构建标准最小 APP1 Exif 段插入到 SOI 之后
-    if has_jpeg_exif_segment(&data) {
-        // 已存在 Exif 段时，原地替换已有的 "YYYY:MM:DD HH:MM:SS\0" 时间字符串（若存在）
-        if patch_existing_exif_datetime(&mut data, dt_bytes) {
-            File::create(path)?.write_all(&data)?;
+    if let Some((exif_start, exif_end)) = find_jpeg_exif_range(&data) {
+        // 仅在 APP1 Exif 段内部替换已有的 "YYYY:MM:DD HH:MM:SS\0"，绝不扫描/误改压缩图像数据区
+        if patch_existing_exif_datetime(&mut data[exif_start..exif_end], dt_bytes) {
+            write_file_atomically(path, &data)?;
             return Ok(true);
         }
         return Ok(false);
@@ -232,27 +244,70 @@ pub fn write_jpeg_exif_time(path: &Path, unix_secs: i64) -> Result<bool> {
     out.extend_from_slice(&app1);
     out.extend_from_slice(&data[2..]);
 
-    File::create(path)?.write_all(&out)?;
+    write_file_atomically(path, &out)?;
     Ok(true)
 }
 
-fn has_jpeg_exif_segment(data: &[u8]) -> bool {
+/// 通过同目录临时文件 + 原子重命名写回文件，避免磁盘满或异常退出截断损坏原图
+fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("jpg");
+    let tmp = path.with_extension(format!("{}.exif.tmp", ext));
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.flush()?;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let mut f = File::create(path)?;
+        f.write_all(bytes)?;
+        f.flush()?;
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
+fn find_jpeg_exif_range(data: &[u8]) -> Option<(usize, usize)> {
     let mut pos = 2usize;
-    while pos + 4 <= data.len() && data[pos] == 0xFF {
-        let marker = data[pos + 1];
+    while pos + 2 <= data.len() {
+        // 跳过 JPEG 段前允许的连续 0xFF 填充字节
+        while pos < data.len() && data[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= data.len() {
+            break;
+        }
+        let marker = data[pos];
+        pos += 1;
         if marker == 0xDA || marker == 0xD9 {
             break; // SOS 或 EOI
         }
-        let seg_len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
-        if seg_len < 2 || pos + 2 + seg_len > data.len() {
+        if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if pos + 2 > data.len() {
             break;
         }
-        if marker == 0xE1 && seg_len >= 8 && &data[pos + 4..pos + 10] == b"Exif\0\0" {
-            return true;
+        let seg_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+        if seg_len < 2 {
+            break;
         }
-        pos += 2 + seg_len;
+        let Some(seg_end) = pos.checked_add(seg_len) else {
+            break;
+        };
+        if seg_end > data.len() {
+            break;
+        }
+        if marker == 0xE1 && seg_len >= 8 && &data[pos + 2..pos + 8] == b"Exif\0\0" {
+            return Some((pos + 2, seg_end));
+        }
+        pos = seg_end;
     }
-    false
+    None
+}
+
+#[cfg(test)]
+fn has_jpeg_exif_segment(data: &[u8]) -> bool {
+    find_jpeg_exif_range(data).is_some()
 }
 
 fn patch_existing_exif_datetime(data: &mut [u8], new_dt_20: &[u8]) -> bool {

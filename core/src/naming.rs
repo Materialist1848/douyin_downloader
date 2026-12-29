@@ -149,14 +149,9 @@ pub fn reserve_unique_file_path(
         _ => stem.to_string(),
     };
 
-    let is_taken = |p: &Path, set: &HashSet<PathBuf>| -> bool {
-        if p.exists() || set.contains(p) {
-            return true;
-        }
-        let tmp1 = p.with_extension(format!("{}.tmp", clean_ext));
-        let tmp2 = p.with_extension(format!("{}.mt.tmp", clean_ext));
-        tmp1.exists() || tmp2.exists()
-    };
+    // 活跃并发占用由内存 RESERVED_PATHS 保证；磁盘仅检查已完成的正式文件，
+    // 不因存在 .tmp 断点文件而跳过原路径，确保暂停/断网后下次重试能真正触发断点续传
+    let is_taken = |p: &Path, set: &HashSet<PathBuf>| -> bool { p.exists() || set.contains(p) };
 
     let candidate = folder.join(format!("{}.{}", numbered_stem, clean_ext));
     if !is_taken(&candidate, &guard) {

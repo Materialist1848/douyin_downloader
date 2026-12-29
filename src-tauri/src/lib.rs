@@ -47,9 +47,19 @@ pub fn run() {
             setup_tray(app.handle())?;
             start_background_scheduler(app.handle().clone(), state.clone());
 
-            // 后台自动补刷此前已下载文件的元数据与系统时间为发布时间
+            // 仅在首次升级时后台补刷此前旧版已下载文件的元数据与系统时间，完成后写入 kv_store 标记避免每次冷启动全盘扫描
             let state_for_fix = state.clone();
             std::thread::spawn(move || {
+                let already_done = state_for_fix
+                    .db
+                    .get_kv("publish_time_backfill_done_v1")
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some("1");
+                if already_done {
+                    return;
+                }
                 if let (Ok(settings), Ok(items)) = (
                     state_for_fix.db.get_settings(),
                     state_for_fix.db.list_completed_files_with_time(),
@@ -77,6 +87,7 @@ pub fn run() {
                             }
                         }
                     }
+                    let _ = state_for_fix.db.set_kv("publish_time_backfill_done_v1", "1");
                 }
             });
 
@@ -93,6 +104,12 @@ pub fn run() {
                         if minimize {
                             api.prevent_close();
                             let _ = win_clone.hide();
+                        } else {
+                            // 未勾选最小化到托盘时，显式彻底退出进程，避免隐藏窗口/托盘残留成打不开的幽灵进程
+                            state_clone
+                                .cancel_flag
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                            win_clone.app_handle().exit(0);
                         }
                     }
                 });
@@ -133,13 +150,6 @@ pub fn run() {
             commands::clean_duplicates,
             commands::get_sync_status,
             commands::get_logs,
-            commands::bridge_log,
-            commands::bridge_report_self,
-            commands::bridge_report_followings_page,
-            commands::bridge_report_followings_done,
-            commands::bridge_report_posts_page,
-            commands::bridge_report_posts_done,
-            commands::bridge_report_captcha,
         ])
         .run(tauri::generate_context!())
         .expect("启动抖音关注自动下载器失败");

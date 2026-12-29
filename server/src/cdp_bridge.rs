@@ -5,9 +5,9 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
 use tokio_tungstenite::tungstenite::Message;
@@ -51,6 +51,8 @@ pub struct CdpBridge {
     child: Mutex<Option<Child>>,
     session: Mutex<Option<Arc<ActiveCdpSession>>>,
     frame_tx: broadcast::Sender<String>,
+    screencast_clients: AtomicUsize,
+    last_activity: std::sync::Mutex<Instant>,
     http: reqwest::Client,
 }
 
@@ -68,13 +70,72 @@ impl CdpBridge {
             child: Mutex::new(None),
             session: Mutex::new(None),
             frame_tx,
+            screencast_clients: AtomicUsize::new(0),
+            last_activity: std::sync::Mutex::new(Instant::now()),
             http,
+        }
+    }
+
+    /// 刷新最近活动时刻，防止正在使用或同步期间被空闲回收
+    fn touch_activity(&self) {
+        if let Ok(mut guard) = self.last_activity.lock() {
+            *guard = Instant::now();
         }
     }
 
     /// 订阅实时 Screencast 视频帧（JPEG base64）
     pub fn subscribe_frames(&self) -> broadcast::Receiver<String> {
         self.frame_tx.subscribe()
+    }
+
+    /// 空闲回收：当无实时画面连接且空闲超过阈值时，优雅退出 Headless Chromium 释放 50% CPU 与 600MB+ 内存
+    /// （`/config/browser_profile` 持久化在磁盘上，登录态与已通过的验证状态不会丢失，下次同步自动按需重启）
+    pub async fn shutdown_if_idle(&self, idle_threshold_secs: u64) -> bool {
+        if self.screencast_clients.load(Ordering::SeqCst) > 0 {
+            return false;
+        }
+        let idle_elapsed = self
+            .last_activity
+            .lock()
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0);
+        if idle_elapsed < idle_threshold_secs {
+            return false;
+        }
+
+        let has_running_child = {
+            let mut guard = self.child.lock().await;
+            match guard.as_mut() {
+                Some(ch) => ch.try_wait().ok().flatten().is_none(),
+                None => false,
+            }
+        };
+        if !has_running_child {
+            return false;
+        }
+
+        // 先尝试通过 CDP Browser.close 通知 Chromium 正常落盘 profile 并退出
+        let active_sess = self.session.lock().await.take();
+        if let Some(sess) = active_sess {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(1500),
+                self.send_cmd_on(&sess, "Browser.close", json!({})),
+            )
+            .await;
+        }
+
+        let mut child_guard = self.child.lock().await;
+        if let Some(mut ch) = child_guard.take() {
+            let exited_gracefully = tokio::time::timeout(Duration::from_secs(3), ch.wait())
+                .await
+                .is_ok();
+            if !exited_gracefully {
+                let _ = ch.kill().await;
+                let _ = ch.wait().await;
+            }
+            return true;
+        }
+        false
     }
 
     fn find_chromium_binary() -> Result<String> {
@@ -334,6 +395,7 @@ impl CdpBridge {
         method: &str,
         params: Value,
     ) -> Result<Value> {
+        self.touch_activity();
         let id = sess.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         sess.pending.lock().await.insert(id, tx);
@@ -531,41 +593,73 @@ impl CdpBridge {
         Ok(count)
     }
 
-    /// 启动 CDP 实时 Screencast 推帧（用于 WebUI 实时低延迟观看与流畅拖动滑块）
+    /// 启动 CDP 实时 Screencast 推帧（带多端引用计数，多标签页同时查看互不误停）
     pub async fn start_screencast(&self) -> Result<()> {
-        let sess = self.ensure_connected().await?;
-        let _ = self
-            .send_cmd_on(
-                &sess,
-                "Emulation.setDeviceMetricsOverride",
-                json!({
-                    "width": 1280,
-                    "height": 800,
-                    "deviceScaleFactor": 1,
-                    "mobile": false
-                }),
-            )
-            .await;
-        let _ = self.send_cmd_on(&sess, "Page.stopScreencast", json!({})).await;
-        self.send_cmd_on(
-            &sess,
-            "Page.startScreencast",
-            json!({
-                "format": "jpeg",
-                "quality": 78,
-                "maxWidth": 1280,
-                "maxHeight": 800,
-                "everyNthFrame": 1
-            }),
-        )
-        .await?;
+        self.touch_activity();
+        let prev = self.screencast_clients.fetch_add(1, Ordering::SeqCst);
+        let sess = match self.ensure_connected().await {
+            Ok(s) => s,
+            Err(e) => {
+                self.screencast_clients.fetch_sub(1, Ordering::SeqCst);
+                return Err(e);
+            }
+        };
+        if prev == 0 {
+            let _ = self
+                .send_cmd_on(
+                    &sess,
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({
+                        "width": 1280,
+                        "height": 800,
+                        "deviceScaleFactor": 1,
+                        "mobile": false
+                    }),
+                )
+                .await;
+            let _ = self.send_cmd_on(&sess, "Page.stopScreencast", json!({})).await;
+            if let Err(e) = self
+                .send_cmd_on(
+                    &sess,
+                    "Page.startScreencast",
+                    json!({
+                        "format": "jpeg",
+                        "quality": 78,
+                        "maxWidth": 1280,
+                        "maxHeight": 800,
+                        "everyNthFrame": 1
+                    }),
+                )
+                .await
+            {
+                self.screencast_clients.fetch_sub(1, Ordering::SeqCst);
+                return Err(e);
+            }
+        }
         Ok(())
     }
 
-    /// 停止实时 Screencast 推帧
+    /// 停止实时 Screencast 推帧（仅当最后一个客户端断开时真正停止推流）
     pub async fn stop_screencast(&self) {
-        if let Ok(sess) = self.ensure_connected().await {
-            let _ = self.send_cmd_on(&sess, "Page.stopScreencast", json!({})).await;
+        self.touch_activity();
+        let mut prev = self.screencast_clients.load(Ordering::SeqCst);
+        while prev > 0 {
+            match self.screencast_clients.compare_exchange(
+                prev,
+                prev - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(cur) => prev = cur,
+            }
+        }
+        if prev <= 1 {
+            if let Some(sess) = self.session.lock().await.clone() {
+                if !sess.tx.is_closed() {
+                    let _ = self.send_cmd_on(&sess, "Page.stopScreencast", json!({})).await;
+                }
+            }
         }
     }
 

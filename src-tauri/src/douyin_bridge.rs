@@ -166,25 +166,44 @@ async fn dispatch_bridge_message_async(app: AppHandle, raw_json: String) {
 
 #[cfg(windows)]
 fn attach_native_message_listener(app: &AppHandle, win: &WebviewWindow) {
-    use webview2_com::WebMessageReceivedEventHandler;
+    use tokio::sync::mpsc;
+    use webview2_com::{take_pwstr, WebMessageReceivedEventHandler};
     use windows_core::PWSTR;
 
-    let app_handle = app.clone();
+    // 单消费者 FIFO 队列严格保序消费桥接消息，彻底杜绝末页 `posts_page` 与 `posts_done` 并发抢跑丢页
+    let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<String>();
+    let app_consumer = app.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(json_part) = msg_rx.recv().await {
+            dispatch_bridge_message_async(app_consumer.clone(), json_part).await;
+        }
+    });
+
     let _ = win.with_webview(move |platform_webview| unsafe {
         let controller = platform_webview.controller();
         if let Ok(core) = controller.CoreWebView2() {
             let handler = WebMessageReceivedEventHandler::create(Box::new(move |_webview, args| {
                 if let Some(args) = args {
+                    // 校验消息来源严格属于抖音官方域名，防第三方页面伪造
+                    let mut source_ptr = PWSTR::null();
+                    let source_ok = if args.Source(&mut source_ptr).is_ok() && !source_ptr.is_null() {
+                        let src = take_pwstr(source_ptr);
+                        src.starts_with("https://www.douyin.com/")
+                            || src.starts_with("https://douyin.com/")
+                            || src == "https://www.douyin.com"
+                    } else {
+                        false
+                    };
+                    if !source_ok {
+                        return Ok(());
+                    }
+
+                    // 使用 take_pwstr 读取并自动 CoTaskMemFree 释放 COM 堆内存，彻底根治堆内存泄漏
                     let mut raw_ptr = PWSTR::null();
                     if args.TryGetWebMessageAsString(&mut raw_ptr).is_ok() && !raw_ptr.is_null() {
-                        if let Ok(text) = raw_ptr.to_string() {
-                            if let Some(json_part) = text.strip_prefix(BRIDGE_MSG_PREFIX) {
-                                let owned = json_part.to_string();
-                                let app_clone = app_handle.clone();
-                                tauri::async_runtime::spawn(async move {
-                                    dispatch_bridge_message_async(app_clone, owned).await;
-                                });
-                            }
+                        let text = take_pwstr(raw_ptr);
+                        if let Some(json_part) = text.strip_prefix(BRIDGE_MSG_PREFIX) {
+                            let _ = msg_tx.send(json_part.to_string());
                         }
                     }
                 }

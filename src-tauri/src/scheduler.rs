@@ -21,6 +21,15 @@ use tauri::{AppHandle, Emitter};
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::Notify;
 
+/// RAII 任务锁守卫：无论任务正常返回、出错或 panic，都保证释放 `is_running` 防止永久锁死
+struct RunningGuard(Arc<AtomicBool>);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// 单账号作品扫描会话上下文（通过唯一 req_id 隔离不同账号的异步分页消息，防止大小号连续扫描串台）
 #[derive(Clone, Debug)]
 pub struct ActivePostScan {
@@ -168,19 +177,30 @@ pub fn start_background_scheduler(app: AppHandle, state: Arc<AppState>) {
                 Err(_) => continue,
             };
             if !settings.auto_sync_enabled {
-                state.update_snapshot(&app, |s| {
-                    s.next_scheduled_at = None;
-                });
+                let had_next = state.get_snapshot().next_scheduled_at.is_some();
+                if had_next {
+                    if let Ok(mut g) = state.next_run_time.lock() {
+                        *g = None;
+                    }
+                    state.update_snapshot(&app, |s| {
+                        s.next_scheduled_at = None;
+                    });
+                }
                 continue;
             }
 
-            let due = {
-                let guard = state.next_run_time.lock().ok();
-                match guard.and_then(|g| *g) {
-                    Some(t) => Local::now() >= t,
-                    None => false,
-                }
-            };
+            let next_opt = state.next_run_time.lock().ok().and_then(|g| *g);
+            if next_opt.is_none() {
+                let _ = state.refresh_next_schedule(&app);
+            }
+
+            let due = state
+                .next_run_time
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .map(|t| Local::now() >= t)
+                .unwrap_or(false);
 
             if due && !state.is_running.load(Ordering::SeqCst) {
                 let profile = state.db.get_login_profile().unwrap_or_default();
@@ -213,6 +233,7 @@ pub fn spawn_creator_sync(app: AppHandle, state: Arc<AppState>, creator_id: i64)
     state.waiting_captcha.store(false, Ordering::SeqCst);
 
     tauri::async_runtime::spawn(async move {
+        let _guard = RunningGuard(state.is_running.clone());
         let res = run_single_creator_pipeline(&app, &state, creator_id).await;
         match res {
             Ok(()) => {
@@ -375,6 +396,7 @@ pub fn spawn_dedup_scan(app: AppHandle, state: Arc<AppState>) -> bool {
     });
 
     tauri::async_runtime::spawn(async move {
+        let _guard = RunningGuard(state.is_running.clone());
         let dl_dir = state
             .db
             .get_settings()
@@ -539,6 +561,9 @@ async fn scan_single_account(
         escaped_sec_uid, req_id
     );
     if let Err(e) = eval_bridge(app, &script) {
+        if let Ok(mut sess) = state.bridge_session.lock() {
+            sess.active_post_account = None;
+        }
         state
             .db
             .add_log("error", &format!("请求博主 {} 作品列表失败: {}", account.nickname, e));
@@ -596,6 +621,7 @@ pub fn spawn_full_sync(app: AppHandle, state: Arc<AppState>) {
     state.waiting_captcha.store(false, Ordering::SeqCst);
 
     tauri::async_runtime::spawn(async move {
+        let _guard = RunningGuard(state.is_running.clone());
         let res = run_full_sync_pipeline(&app, &state).await;
 
         let finished_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -995,12 +1021,12 @@ async fn download_creator_works(
                     break;
                 };
 
-                // 下载前检查该博主记录表与本地文件：即使你修改剪辑了视频，只要保留了标题就视为同一视频直接跳过
+                // 下载前原子检查该博主记录表与本地剪辑文件（同时占位防止多 Worker 并发下载同标题作品）
                 let existing_hit = ledger_ref
                     .lock()
                     .ok()
-                    .and_then(|g| g.as_ref().and_then(|l| l.find_existing_match(&work)));
-                if existing_hit.is_some() {
+                    .and_then(|mut g| g.as_mut().and_then(|l| l.try_claim_or_match(&work)));
+                if let Some(reason) = existing_hit {
                     let _ = state_clone.db.update_work_status(
                         &work.aweme_id,
                         WorkStatus::Completed,
@@ -1012,6 +1038,15 @@ async fn download_creator_works(
                             let _ = l.record_work(&work, &[]);
                         }
                     }
+                    state_clone.db.add_log(
+                        "info",
+                        &format!(
+                            "已按标题跳过重复下载 [{} / {}]: {}",
+                            creator.display_name,
+                            work.title.chars().take(28).collect::<String>(),
+                            reason
+                        ),
+                    );
                     let (c_done, _, c_total) = state_clone
                         .db
                         .get_creator_work_counts(creator.id)
@@ -1129,6 +1164,11 @@ async fn download_creator_works(
                         });
                     }
                     Err(e) => {
+                        if let Ok(mut g) = ledger_ref.lock() {
+                            if let Some(ref mut l) = *g {
+                                l.release_in_flight(&work);
+                            }
+                        }
                         let err_str = e.to_string();
                         let new_status = if state_clone.cancel_flag.load(Ordering::SeqCst) {
                             WorkStatus::Pending

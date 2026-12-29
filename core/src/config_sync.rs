@@ -21,8 +21,18 @@ pub fn save_backup_to_path(db: &Database, path: &Path) -> Result<()> {
     let json = export_backup_json(db)?;
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, json.as_bytes()).context("写入临时配置文件失败")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
     if fs::rename(&tmp, path).is_err() {
         fs::write(path, json.as_bytes()).context("写入 config.json 失败")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
         let _ = fs::remove_file(&tmp);
     }
     Ok(())

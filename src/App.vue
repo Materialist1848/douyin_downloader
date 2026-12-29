@@ -143,6 +143,12 @@ onMounted(async () => {
       }
     })
   );
+  // 手机切后台/锁屏后 SSE 重连时自动补拉一次最新进度条、日志与博主列表
+  unlisteners.push(
+    await api.onSseReconnected(() => {
+      refreshAll();
+    })
+  );
 });
 
 onUnmounted(() => {

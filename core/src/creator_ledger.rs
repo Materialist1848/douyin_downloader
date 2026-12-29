@@ -27,6 +27,8 @@ pub struct CreatorLedger {
     creator_dir: PathBuf,
     entries: Vec<CreatorLedgerEntry>,
     disk_files: Vec<DiskMediaEntry>,
+    /// 并发下载占位集合：防止多 Worker 同时领到同博主大小号发的同标题视频时发生 TOCTOU 重复下载
+    in_flight_keys: HashSet<(String, String)>,
 }
 
 fn is_video_ext(ext: &str) -> bool {
@@ -112,27 +114,18 @@ fn is_generic_title(norm_title: &str) -> bool {
     norm_title.is_empty() || norm_title == "无标题" || norm_title == "untitled"
 }
 
-/// 针对剪辑改名场景的标题等价判定：
+/// 针对本地剪辑改名文件的标题保留判定（仅用于无 aweme_id 的磁盘文件或本地补录记录）：
 /// - 若两标题完全相同（且非「无标题」），视为同一视频
-/// - 若作品原标题有效字符数 >= 4（非泛化短词），且本地文件或记录表标题完整包含该原标题（如 `今天去吃火锅_精剪版` 包含 `今天去吃火锅`），同样视为同一视频
-fn titles_match_with_edit_tolerance(work_norm: &str, existing_norm: &str) -> bool {
-    if is_generic_title(work_norm) || is_generic_title(existing_norm) {
+/// - 若作品原标题有效字符数 >= 6（防止短标题/通用话题如 `#日常Vlog` 误杀新视频），
+///   且本地剪辑后的文件名完整包含该原标题（如 `[收藏]周末去西湖散步拍大片_剪辑版.mov`），视为同一视频
+fn disk_title_matches_edited(work_norm: &str, disk_norm: &str) -> bool {
+    if is_generic_title(work_norm) || is_generic_title(disk_norm) {
         return false;
     }
-    if work_norm == existing_norm {
+    if work_norm == disk_norm {
         return true;
     }
-    let work_chars = work_norm.chars().count();
-    let existing_chars = existing_norm.chars().count();
-    // 只要修改/剪辑后的文件名保留了完整原标题（>=4字），直接视为同一视频
-    if work_chars >= 4 && existing_norm.contains(work_norm) {
-        return true;
-    }
-    // 兼容原标题被用户截短但保留了核心部分（>=8字且完全被原标题包含）或旧文件未截断
-    if existing_chars >= 8 && work_norm.contains(existing_norm) {
-        return true;
-    }
-    false
+    work_norm.chars().count() >= 6 && disk_norm.contains(work_norm)
 }
 
 /// 扫描单个博主文件夹内现有媒体文件，构建文件名索引与待补录清单
@@ -226,11 +219,12 @@ fn csv_escape(field: &str) -> String {
     }
 }
 
-/// 标准 RFC4180 CSV 单行解析（支持双引号内包含逗号与转义双引号）
-fn parse_csv_line(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut cur = String::new();
-    let mut chars = line.chars().peekable();
+/// 标准 RFC4180 CSV 全文状态机解析（完整支持双引号内包含逗号、转义双引号与跨行 `\r\n`）
+fn parse_csv_records(content: &str) -> Vec<Vec<String>> {
+    let mut records: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut chars = content.chars().peekable();
     let mut in_quotes = false;
 
     while let Some(ch) = chars.next() {
@@ -238,23 +232,47 @@ fn parse_csv_line(line: &str) -> Vec<String> {
             if ch == '"' {
                 if chars.peek() == Some(&'"') {
                     chars.next();
-                    cur.push('"');
+                    field.push('"');
                 } else {
                     in_quotes = false;
                 }
             } else {
-                cur.push(ch);
+                field.push(ch);
             }
-        } else if ch == '"' && cur.is_empty() {
-            in_quotes = true;
-        } else if ch == ',' {
-            fields.push(std::mem::take(&mut cur));
         } else {
-            cur.push(ch);
+            match ch {
+                '"' if field.is_empty() => in_quotes = true,
+                ',' => row.push(std::mem::take(&mut field)),
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    row.push(std::mem::take(&mut field));
+                    if row.iter().any(|c| !c.trim().is_empty()) {
+                        records.push(std::mem::take(&mut row));
+                    } else {
+                        row.clear();
+                    }
+                }
+                '\n' => {
+                    row.push(std::mem::take(&mut field));
+                    if row.iter().any(|c| !c.trim().is_empty()) {
+                        records.push(std::mem::take(&mut row));
+                    } else {
+                        row.clear();
+                    }
+                }
+                _ => field.push(ch),
+            }
         }
     }
-    fields.push(cur);
-    fields
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        if row.iter().any(|c| !c.trim().is_empty()) {
+            records.push(row);
+        }
+    }
+    records
 }
 
 /// 从指定 CSV 文件读取全部已下载记录条目
@@ -267,12 +285,7 @@ pub fn read_ledger_file(csv_path: &Path) -> Result<Vec<CreatorLedgerEntry>> {
     let content = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     let mut out = Vec::new();
 
-    for (idx, raw_line) in content.lines().enumerate() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.trim().is_empty() {
-            continue;
-        }
-        let cols = parse_csv_line(line);
+    for (idx, cols) in parse_csv_records(content).into_iter().enumerate() {
         // 跳过表头行
         if idx == 0
             && (cols.first().map(|s| s.trim()) == Some("作品ID")
@@ -464,7 +477,32 @@ impl CreatorLedger {
             creator_dir: creator_dir.to_path_buf(),
             entries,
             disk_files,
+            in_flight_keys: HashSet::new(),
         })
+    }
+
+    /// 原子检查作品是否已存在或正在并发下载中；若未命中则立即占位防止多 Worker 重复下载同标题作品
+    pub fn try_claim_or_match(&mut self, work: &WorkRecord) -> Option<String> {
+        if let Some(hit) = self.find_existing_match(work) {
+            return Some(hit);
+        }
+        let work_norm = normalize_title_for_match(&work.title);
+        if !is_generic_title(&work_norm) {
+            let key = (work.media_type.as_str().to_string(), work_norm);
+            if !self.in_flight_keys.insert(key) {
+                return Some("同标题作品正在并发下载中".to_string());
+            }
+        }
+        None
+    }
+
+    /// 释放并发下载占位（下载完成或失败退出时调用）
+    pub fn release_in_flight(&mut self, work: &WorkRecord) {
+        let work_norm = normalize_title_for_match(&work.title);
+        if !is_generic_title(&work_norm) {
+            self.in_flight_keys
+                .remove(&(work.media_type.as_str().to_string(), work_norm));
+        }
     }
 
     /// 检查一个待下载作品是否已在记录表中或博主文件夹内存在（即使你修改剪辑了文件，只要保留了标题即视为同一视频）
@@ -473,15 +511,22 @@ impl CreatorLedger {
         let work_norm = normalize_title_for_match(&work.title);
         let pub_date = format_publish_date(work.create_time);
 
-        // 1. 先查 `已下载记录.csv`：按 aweme_id 精确命中，或按标题（含剪辑保留标题容错）命中
+        // 1. 先查 `已下载记录.csv`：
+        //    - 有明确 aweme_id 的条目仅按同 ID 或精确同标题匹配（防止同系列不同作品误跳过）
+        //    - 无 aweme_id 的本地补录条目（如手动剪辑文件）额外支持保留标题匹配
         for e in &self.entries {
             if !work.aweme_id.is_empty() && e.aweme_id == work.aweme_id {
                 return Some(format!("记录表已存在同作品ID ({})", e.title));
             }
-            if e.media_type == mtype
-                && titles_match_with_edit_tolerance(&work_norm, &e.normalized_title)
-            {
-                return Some(format!("记录表已存在同标题作品「{}」", e.title));
+            if e.media_type == mtype && !is_generic_title(&work_norm) {
+                if e.normalized_title == work_norm {
+                    return Some(format!("记录表已存在同标题作品「{}」", e.title));
+                }
+                if e.aweme_id.is_empty()
+                    && disk_title_matches_edited(&work_norm, &e.normalized_title)
+                {
+                    return Some(format!("记录表已存在保留该标题的本地记录「{}」", e.title));
+                }
             }
         }
 
@@ -489,7 +534,7 @@ impl CreatorLedger {
         if !is_generic_title(&work_norm) {
             for df in &self.disk_files {
                 if df.media_type == mtype
-                    && titles_match_with_edit_tolerance(&work_norm, &df.normalized_stem)
+                    && disk_title_matches_edited(&work_norm, &df.normalized_stem)
                 {
                     return Some(format!("本地已存在保留该标题的文件「{}」", df.file_name));
                 }
@@ -512,6 +557,7 @@ impl CreatorLedger {
 
     /// 将新下载完成（或经标题匹配跳过）的作品记入该博主文件夹下的 `已下载记录.csv`
     pub fn record_work(&mut self, work: &WorkRecord, saved_files: &[String]) -> Result<()> {
+        self.release_in_flight(work);
         let entry = work_to_ledger_entry(work, saved_files);
         let norm = entry.normalized_title.clone();
         let mtype = entry.media_type.clone();

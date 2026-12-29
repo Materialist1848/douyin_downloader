@@ -26,6 +26,7 @@ impl Database {
         let conn = Connection::open(db_path).context("打开 SQLite 数据库失败")?;
         conn.execute_batch(
             "
+            PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON;
 
@@ -105,6 +106,30 @@ impl Database {
 
     fn now_str() -> String {
         Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+    }
+
+    /// 读取 kv_store 中的简单状态标记
+    pub fn get_kv(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("数据库锁异常"))?;
+        let val = conn
+            .query_row(
+                "SELECT value FROM kv_store WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    /// 写入 kv_store 简单状态标记
+    pub fn set_kv(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("数据库锁异常"))?;
+        conn.execute(
+            "INSERT INTO kv_store (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
     }
 
     /// 写入运行日志（保留最近 500 条）
@@ -489,16 +514,17 @@ impl Database {
         Ok(row)
     }
 
-    /// 列出所有活跃创作者（至少包含 1 个仍在活跃清单中的账号）
+    /// 列出所有活跃创作者（至少包含 1 个仍在活跃清单中的账号；采用 3 条聚合 SQL 消除 N+1 查询瓶颈）
     pub fn list_active_creators(&self) -> Result<Vec<CreatorWithAccounts>> {
         let conn = self.conn.lock().map_err(|_| anyhow!("数据库锁异常"))?;
+
+        // 1. 一次查出全部活跃博主
         let mut stmt = conn.prepare(
             "SELECT c.id, c.display_name, c.folder_name, c.enabled, c.note, c.created_at, c.updated_at
              FROM creators c
              WHERE EXISTS (SELECT 1 FROM accounts a WHERE a.creator_id = c.id AND a.is_following = 1)
              ORDER BY c.display_name COLLATE NOCASE ASC",
         )?;
-
         let creators: Vec<Creator> = stmt
             .query_map([], |r| {
                 Ok(Creator {
@@ -513,51 +539,78 @@ impl Database {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let mut results = Vec::with_capacity(creators.len());
-        for creator in creators {
-            let mut acc_stmt = conn.prepare(
-                "SELECT a.sec_uid, a.uid, a.creator_id, a.nickname, a.unique_id, a.avatar_url,
-                        a.label, a.source, a.is_following, a.initial_sync_done, a.last_synced_at,
-                        (SELECT COUNT(1) FROM works w WHERE w.account_sec_uid = a.sec_uid AND w.status = 'completed')
-                 FROM accounts a
-                 WHERE a.creator_id = ?1 AND a.is_following = 1
-                 ORDER BY CASE WHEN a.label = '主号' THEN 0 ELSE 1 END, a.nickname ASC",
-            )?;
-            let accounts: Vec<Account> = acc_stmt
-                .query_map(params![creator.id], |r| {
-                    Ok(Account {
-                        sec_uid: r.get(0)?,
-                        uid: r.get(1)?,
-                        creator_id: r.get(2)?,
-                        nickname: r.get(3)?,
-                        unique_id: r.get(4)?,
-                        avatar_url: r.get(5)?,
-                        label: r.get(6)?,
-                        source: r.get(7)?,
-                        is_following: r.get::<_, i64>(8)? != 0,
-                        initial_sync_done: r.get::<_, i64>(9)? != 0,
-                        last_synced_at: r.get(10)?,
-                        downloaded_count: r.get(11)?,
-                    })
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+        // 2. 一次查出全部活跃账号及其已完成作品数，按 creator_id 归组
+        let mut acc_stmt = conn.prepare(
+            "SELECT a.sec_uid, a.uid, a.creator_id, a.nickname, a.unique_id, a.avatar_url,
+                    a.label, a.source, a.is_following, a.initial_sync_done, a.last_synced_at,
+                    COALESCE(wc.cnt, 0)
+             FROM accounts a
+             LEFT JOIN (
+                 SELECT account_sec_uid, COUNT(1) AS cnt
+                 FROM works
+                 WHERE status = 'completed'
+                 GROUP BY account_sec_uid
+             ) wc ON wc.account_sec_uid = a.sec_uid
+             WHERE a.is_following = 1
+             ORDER BY CASE WHEN a.label = '主号' THEN 0 ELSE 1 END, a.nickname ASC",
+        )?;
+        let mut accounts_by_creator: std::collections::HashMap<i64, Vec<Account>> =
+            std::collections::HashMap::new();
+        let acc_rows = acc_stmt.query_map([], |r| {
+            Ok(Account {
+                sec_uid: r.get(0)?,
+                uid: r.get(1)?,
+                creator_id: r.get(2)?,
+                nickname: r.get(3)?,
+                unique_id: r.get(4)?,
+                avatar_url: r.get(5)?,
+                label: r.get(6)?,
+                source: r.get(7)?,
+                is_following: r.get::<_, i64>(8)? != 0,
+                initial_sync_done: r.get::<_, i64>(9)? != 0,
+                last_synced_at: r.get(10)?,
+                downloaded_count: r.get(11)?,
+            })
+        })?;
+        for row in acc_rows {
+            let acc = row?;
+            accounts_by_creator
+                .entry(acc.creator_id)
+                .or_default()
+                .push(acc);
+        }
 
-            let (total_downloaded, pending_count, failed_count): (i64, i64, i64) = conn.query_row(
-                "SELECT
+        // 3. 一次聚合查出所有博主的作品状态统计
+        let mut stat_stmt = conn.prepare(
+            "SELECT creator_id,
                     SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END),
                     SUM(CASE WHEN status IN ('pending', 'downloading') THEN 1 ELSE 0 END),
                     SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END)
-                 FROM works WHERE creator_id = ?1",
-                params![creator.id],
-                |r| {
-                    Ok((
-                        r.get::<_, Option<i64>>(0)?.unwrap_or(0),
-                        r.get::<_, Option<i64>>(1)?.unwrap_or(0),
-                        r.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                    ))
-                },
-            )?;
+             FROM works
+             GROUP BY creator_id",
+        )?;
+        let mut stats_by_creator: std::collections::HashMap<i64, (i64, i64, i64)> =
+            std::collections::HashMap::new();
+        let stat_rows = stat_stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+            ))
+        })?;
+        for row in stat_rows {
+            let (cid, done, pend, fail) = row?;
+            stats_by_creator.insert(cid, (done, pend, fail));
+        }
 
+        let mut results = Vec::with_capacity(creators.len());
+        for creator in creators {
+            let accounts = accounts_by_creator.remove(&creator.id).unwrap_or_default();
+            let (total_downloaded, pending_count, failed_count) = stats_by_creator
+                .get(&creator.id)
+                .copied()
+                .unwrap_or((0, 0, 0));
             results.push(CreatorWithAccounts {
                 creator,
                 accounts,
@@ -704,7 +757,9 @@ impl Database {
                 let old_dir = download_root.join(&target_folder);
                 let new_dir = download_root.join(&new_folder);
                 if old_dir.exists() && old_dir != new_dir {
-                    let _ = fs::rename(&old_dir, &new_dir);
+                    fs::rename(&old_dir, &new_dir)
+                        .with_context(|| format!("重命名博主文件夹失败（请先关闭占用该目录的程序）: {}", target_folder))?;
+                    Self::rewrite_works_folder_prefix(&tx, target_creator_id, &target_folder, &new_folder, &now)?;
                 }
                 target_folder = new_folder;
                 tx.execute(
@@ -779,7 +834,8 @@ impl Database {
             )?;
             merged_accounts += changed;
 
-            // 3. 更新作品归属
+            // 3. 更新作品归属并同步修正 saved_files_json 目录前缀
+            Self::rewrite_works_folder_prefix(&tx, src_id, &src_folder, &target_folder, &now)?;
             tx.execute(
                 "UPDATE works SET creator_id = ?1, updated_at = ?2 WHERE creator_id = ?3",
                 params![target_creator_id, now, src_id],
@@ -868,7 +924,9 @@ impl Database {
             let old_dir = download_root.join(&old_folder);
             let new_dir = download_root.join(&new_folder);
             if old_dir.exists() && !new_dir.exists() {
-                let _ = fs::rename(&old_dir, &new_dir);
+                fs::rename(&old_dir, &new_dir)
+                    .with_context(|| format!("重命名博主文件夹失败（请先关闭占用该目录的程序）: {}", old_folder))?;
+                Self::rewrite_works_folder_prefix(&tx, creator_id, &old_folder, &new_folder, &now)?;
             }
         }
 
@@ -884,6 +942,54 @@ impl Database {
         )?;
 
         tx.commit()?;
+        Ok(())
+    }
+
+    /// 文件夹改名或合并迁移后，同步修正该博主所有作品 `saved_files_json` 的目录前缀
+    fn rewrite_works_folder_prefix(
+        tx: &rusqlite::Transaction<'_>,
+        creator_id: i64,
+        old_folder: &str,
+        new_folder: &str,
+        now: &str,
+    ) -> Result<()> {
+        if old_folder == new_folder {
+            return Ok(());
+        }
+        let mut stmt = tx.prepare(
+            "SELECT aweme_id, saved_files_json FROM works WHERE creator_id = ?1 AND saved_files_json != '[]'",
+        )?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map(params![creator_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+
+        let old_prefix = format!("{}/", old_folder);
+        for (aweme_id, json_str) in rows {
+            let files: Vec<String> = serde_json::from_str(&json_str).unwrap_or_default();
+            let mut changed = false;
+            let updated: Vec<String> = files
+                .into_iter()
+                .map(|p| {
+                    let norm = p.replace('\\', "/");
+                    if let Some(rest) = norm.strip_prefix(&old_prefix) {
+                        changed = true;
+                        format!("{}/{}", new_folder, rest)
+                    } else {
+                        p
+                    }
+                })
+                .collect();
+            if changed {
+                if let Ok(new_json) = serde_json::to_string(&updated) {
+                    tx.execute(
+                        "UPDATE works SET saved_files_json = ?1, updated_at = ?2 WHERE aweme_id = ?3",
+                        params![new_json, now, aweme_id],
+                    )?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1188,7 +1294,13 @@ impl Database {
         backup: &ConfigBackup,
         preserve_download_dir: Option<&str>,
     ) -> Result<ImportBackupResult> {
+        let current_sync_path = self
+            .get_settings()
+            .map(|s| s.config_sync_path)
+            .unwrap_or_default();
         let mut settings = backup.settings.clone();
+        // 安全防护：忽略导入包中自带的外部 config_sync_path，始终保留本机原有同步路径，防止导入恶意配置向任意路径写文件
+        settings.config_sync_path = current_sync_path;
         if let Some(dir) = preserve_download_dir {
             if !dir.trim().is_empty() {
                 settings.download_dir = dir.to_string();
